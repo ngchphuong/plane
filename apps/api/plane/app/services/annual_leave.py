@@ -9,11 +9,17 @@ from uuid import UUID
 from django.db import transaction
 from django.db.models import Sum
 from django.utils import timezone
+from rest_framework import serializers
 from rest_framework.exceptions import APIException, PermissionDenied, ValidationError
 from rest_framework.generics import get_object_or_404
 
 from plane.app.serializers.annual_leave import AnnualLeaveDayInputSerializer
-from plane.app.services.annual_leave_calendar import expand_days, request_years
+from plane.app.services.annual_leave_calendar import (
+    calculate_range,
+    expand_days,
+    parse_hhmm,
+    request_years,
+)
 from plane.app.services.annual_leave_notifications import notify_leave
 from plane.db.models import (
     AnnualLeaveBalance,
@@ -86,7 +92,7 @@ class AnnualLeaveService:
         return {period.year: period for period in periods}
 
     @classmethod
-    def normalize_days(cls, workspace, employee, raw_days, *, submitting=False):
+    def normalize_days(cls, workspace, employee, raw_days, *, submitting=False, exclude_request_id=None):
         periods = cls._open_periods(workspace, request_years(raw_days), submitting)
         serializer = AnnualLeaveDayInputSerializer(data=expand_days(raw_days, periods), many=True, allow_empty=False)
         serializer.is_valid(raise_exception=True)
@@ -95,10 +101,12 @@ class AnnualLeaveService:
             raise ValidationError("Enter each leave date only once.")
 
         granted = AnnualLeaveBalance.objects.filter(
-            employee=employee,
-            period__in=periods.values(),
-            entries__entry_type=AnnualLeaveLedgerEntry.Kind.GRANT,
-            entries__deleted_at__isnull=True,
+            id__in=AnnualLeaveBalance.objects.filter(
+                employee=employee,
+                period__in=periods.values(),
+                entries__entry_type=AnnualLeaveLedgerEntry.Kind.GRANT,
+                entries__deleted_at__isnull=True,
+            ).values("id")
         )
         if submitting:
             granted = granted.order_by("period_id").select_for_update(of=("self",))
@@ -117,11 +125,153 @@ class AnnualLeaveService:
             elif item["minutes"] > basis:
                 raise ValidationError(f"Hours for {date} exceed one leave day.")
             days.append(
-                AnnualLeaveRequestDay(balance=balance, local_date=date, minutes=item["minutes"], unit=item["unit"])
+                AnnualLeaveRequestDay(
+                    balance=balance, local_date=date, minutes=item["minutes"], unit=item["unit"], segments=[]
+                )
             )
         if submitting and any(row["after_minutes"] < 0 for row in cls.breakdown(days)):
             raise ValidationError("The employee does not have enough leave balance.")
+        cls._check_overlaps(days, exclude_request_id=exclude_request_id)
         return days
+
+    @staticmethod
+    def _years_for_range(from_date, to_date):
+        return set(range(from_date.year, to_date.year + 1))
+
+    @classmethod
+    def _range_days(cls, workspace, employee, payload, *, submitting=False, exclude_request_id=None):
+        date_field = serializers.DateField()
+        from_date = date_field.run_validation(payload.get("from_date"))
+        to_date = date_field.run_validation(payload.get("to_date"))
+        from_time_value = payload.get("from_time")
+        to_time_value = payload.get("to_time")
+        from_time = parse_hhmm(from_time_value)
+        to_time = parse_hhmm(to_time_value)
+        if from_date > to_date:
+            raise ValidationError("The end date must be on or after the start date.")
+        periods = cls._open_periods(workspace, cls._years_for_range(from_date, to_date), submitting)
+        calculated = calculate_range(from_date, from_time_value, to_date, to_time_value, periods)
+        granted = AnnualLeaveBalance.objects.filter(
+            id__in=AnnualLeaveBalance.objects.filter(
+                employee=employee,
+                period__in=periods.values(),
+                entries__entry_type=AnnualLeaveLedgerEntry.Kind.GRANT,
+                entries__deleted_at__isnull=True,
+            ).values("id")
+        )
+        if submitting:
+            granted = granted.order_by("period_id").select_for_update(of=("self",))
+        balances = {balance.period_id: balance for balance in granted}
+        segments_by_date = defaultdict(list)
+        minutes_by_date = defaultdict(int)
+        for segment in calculated["segments"]:
+            date = date_field.run_validation(segment["date"])
+            segments_by_date[date].append(segment)
+            minutes_by_date[date] += segment["minutes"]
+        days = []
+        for date, segments in sorted(segments_by_date.items()):
+            period = periods.get(date.year)
+            balance = balances.get(period.id if period else None)
+            if balance is None:
+                raise ValidationError(f"You have not been granted leave for {date.year}.")
+            if minutes_by_date[date] > balance.day_minutes_snapshot:
+                raise ValidationError(f"The selected time on {date} exceeds one leave day.")
+            days.append(
+                AnnualLeaveRequestDay(
+                    balance=balance,
+                    local_date=date,
+                    minutes=minutes_by_date[date],
+                    unit=AnnualLeaveRequestDay.Unit.HOURS,
+                    segments=segments,
+                )
+            )
+        if not days:
+            raise ValidationError("The selected range contains no working time.")
+        if submitting and any(row["after_minutes"] < 0 for row in cls.breakdown(days)):
+            raise ValidationError("The employee does not have enough leave balance.")
+        cls._check_overlaps(days, exclude_request_id=exclude_request_id)
+        snapshot = {
+            str(year): {
+                "work_start": periods[year].work_start,
+                "lunch_start": periods[year].lunch_start,
+                "lunch_end": periods[year].lunch_end,
+                "work_end": periods[year].work_end,
+            }
+            for year in sorted(periods)
+        }
+        return (
+            days,
+            snapshot,
+            {
+                "from_date": from_date,
+                "from_time": f"{from_time // 60:02d}:{from_time % 60:02d}",
+                "to_date": to_date,
+                "to_time": f"{to_time // 60:02d}:{to_time % 60:02d}",
+            },
+        )
+
+    @classmethod
+    def _check_overlaps(cls, days, *, exclude_request_id=None):
+        if not days:
+            return
+        dates = [day.local_date for day in days]
+        balance_ids = [day.balance_id for day in days]
+        query = AnnualLeaveRequestDay.objects.filter(
+            balance_id__in=balance_ids,
+            local_date__in=dates,
+            request__status=AnnualLeaveRequest.Status.APPROVED,
+            request__deleted_at__isnull=True,
+            deleted_at__isnull=True,
+        ).select_related("request")
+        if exclude_request_id:
+            query = query.exclude(request_id=exclude_request_id)
+        current = {(day.balance_id, day.local_date): day for day in days}
+        for existing in query:
+            incoming = current.get((existing.balance_id, existing.local_date))
+            if incoming is None:
+                continue
+            # Legacy requests have no time range. Treat their whole date as occupied.
+            if not incoming.segments or not existing.segments:
+                raise ValidationError(f"The leave request overlaps an approved request on {existing.local_date}.")
+            incoming_intervals = [
+                (item["start_minute"], item["end_minute"]) if isinstance(item, dict) else item
+                for item in incoming.segments
+            ]
+            existing_intervals = [
+                (item["start_minute"], item["end_minute"]) if isinstance(item, dict) else item
+                for item in existing.segments
+            ]
+            for start, end in incoming_intervals:
+                if any(start < old_end and old_start < end for old_start, old_end in existing_intervals):
+                    raise ValidationError(f"The leave request overlaps an approved request on {existing.local_date}.")
+
+    @classmethod
+    def _payload(cls, raw_days, reason):
+        if isinstance(raw_days, dict):
+            payload = dict(raw_days)
+            supplied_reason = payload.pop("reason", reason)
+            has_days = "days" in payload
+            range_fields = {"from_date", "from_time", "to_date", "to_time"}
+            has_range = bool(range_fields.intersection(payload))
+            if has_days and has_range:
+                raise ValidationError("Do not mix days with a time range.")
+            if has_days:
+                return "legacy", payload["days"], supplied_reason, payload
+            if not range_fields.issubset(payload):
+                raise ValidationError("from_date, from_time, to_date and to_time are required.")
+            return "range", payload, supplied_reason, payload
+        return "legacy", raw_days, reason, {"days": raw_days}
+
+    @classmethod
+    def _same_range(cls, request, payload, reason):
+        return (
+            request.from_date is not None
+            and str(request.from_date) == str(payload.get("from_date"))
+            and request.from_time == payload.get("from_time")
+            and str(request.to_date) == str(payload.get("to_date"))
+            and request.to_time == payload.get("to_time")
+            and request.reason == cls._reason(reason)
+        )
 
     @staticmethod
     def remaining(balance_id):
@@ -154,8 +304,14 @@ class AnnualLeaveService:
 
     @classmethod
     def preview(cls, workspace, employee, raw_days) -> dict:
-        days = cls.normalize_days(workspace, employee, raw_days)
+        mode, value, reason, payload = cls._payload(raw_days, "")
+        if mode == "range":
+            days, _, metadata = cls._range_days(workspace, employee, payload)
+        else:
+            days = cls.normalize_days(workspace, employee, value)
+            metadata = {}
         return {
+            **metadata,
             "total_minutes": sum(day.minutes for day in days),
             "breakdown_by_year": cls.breakdown(days),
             "days": [
@@ -164,6 +320,7 @@ class AnnualLeaveService:
                     "year": day.local_date.year,
                     "minutes": day.minutes,
                     "unit": day.unit,
+                    "segments": day.segments,
                 }
                 for day in days
             ],
@@ -194,38 +351,64 @@ class AnnualLeaveService:
 
     @classmethod
     @transaction.atomic
-    def create_request(cls, workspace, employee, actor, raw_days, reason):
+    def create_request(cls, workspace, employee, actor, raw_days=None, reason=None):
         if cls.member(workspace, actor.id).id != employee.id:
             raise PermissionDenied("You can only submit a leave request for yourself.")
+        mode, value, reason, payload = cls._payload(raw_days, reason)
         request = AnnualLeaveRequest(employee=employee, created_by=actor)
-        return cls._submit(request, actor, raw_days, reason)
+        return cls._submit(request, actor, mode, value, reason, payload)
 
     @classmethod
     @transaction.atomic
-    def edit_request(cls, request_id, actor, raw_days, reason, *, workspace=None, updated_at=None):
+    def edit_request(cls, request_id, actor, raw_days=None, reason=None, *, workspace=None, updated_at=None):
         request = cls._locked_request(request_id, workspace)
         if cls.member(request.employee.workspace, actor.id).id != request.employee_id:
             raise PermissionDenied("Only the employee can edit a request.")
         cls._check_revision(request, updated_at)
         if request.status != AnnualLeaveRequest.Status.PENDING:
             raise AnnualLeaveConflict("Only pending requests can be edited.")
-        return cls._submit(request, actor, raw_days, reason, editing=True)
+        mode, value, reason, payload = cls._payload(raw_days, reason)
+        return cls._submit(request, actor, mode, value, reason, payload, editing=True)
 
     @classmethod
-    def _submit(cls, request, actor, raw_days, reason, *, editing=False):
-        request.reason = cls._reason(reason)
-        days = cls.normalize_days(request.employee.workspace, request.employee, raw_days, submitting=True)
+    def _submit(cls, request, actor, mode, value, reason, payload, *, editing=False):
+        reason = cls._reason(reason)
         previous = request.status if editing else None
+        preserve = editing and mode == "range" and cls._same_range(request, payload, reason)
+        if preserve:
+            days = list(request.days.all())
+            snapshot = request.working_hours_snapshot
+            metadata = {
+                "from_date": request.from_date,
+                "from_time": request.from_time,
+                "to_date": request.to_date,
+                "to_time": request.to_time,
+            }
+        elif mode == "range":
+            days, snapshot, metadata = cls._range_days(
+                request.employee.workspace, request.employee, payload, submitting=True, exclude_request_id=request.id
+            )
+        else:
+            days = cls.normalize_days(
+                request.employee.workspace, request.employee, value, submitting=True, exclude_request_id=request.id
+            )
+            snapshot = {}
+            metadata = {"from_date": None, "from_time": None, "to_date": None, "to_time": None}
+        request.reason = reason
+        request.working_hours_snapshot = snapshot
+        for field, value in metadata.items():
+            setattr(request, field, value)
         if editing:
             request.days.all().delete()
             request.updated_by = actor
         request.save(disable_auto_set_user=True)
-        for day in days:
-            day.request = request
-            day.created_by = actor
-        AnnualLeaveRequestDay.objects.bulk_create(days)
+        if not preserve:
+            for day in days:
+                day.request = request
+                day.created_by = actor
+            AnnualLeaveRequestDay.objects.bulk_create(days)
         AnnualLeaveRequestEvent.objects.create(
-            request=request, actor=actor, from_status=previous, to_status=request.status, reason=request.reason
+            request=request, actor=actor, from_status=previous, to_status=request.status, reason=reason
         )
         notify_leave(request, actor, previous)
         return request
@@ -233,33 +416,29 @@ class AnnualLeaveService:
     @classmethod
     def _deductions(cls, request):
         days = list(request.days.all())
-        # Validate saved durations against the current calendar and locked balances.
-        raw = [{"date": day.local_date.isoformat(), "minutes": day.minutes} for day in days]
-        checked = cls.normalize_days(request.employee.workspace, request.employee, raw, submitting=True)
-        if any(day.balance_id != current.balance_id for day, current in zip(days, checked, strict=True)):
-            raise ValidationError("The original balance is no longer available.")
-        # Durations have no start time. Enforce a single day maximum per date.
-        approved_days = (
-            AnnualLeaveRequestDay.objects.filter(
-                balance_id__in={day.balance_id for day in checked},
-                local_date__in=[day.local_date for day in checked],
-                request__status=AnnualLeaveRequest.Status.APPROVED,
-                request__deleted_at__isnull=True,
+        balances = {
+            balance.id: balance
+            for balance in AnnualLeaveBalance.objects.select_for_update(of=("self",))
+            .filter(
+                id__in={day.balance_id for day in days},
+                period__workspace=request.employee.workspace,
+                period__status=AnnualLeavePeriod.Status.OPEN,
             )
-            .values("local_date")
-            .annotate(total=Sum("minutes"))
-        )
-        used = {row["local_date"]: row["total"] for row in approved_days}
+            .order_by("period_id")
+        }
+        if not days or any(day.balance_id not in balances for day in days):
+            raise ValidationError("Each requested date must belong to an open leave period.")
+        cls._check_overlaps(days, exclude_request_id=request.id)
         debits = defaultdict(int)
-        for day in checked:
-            if used.get(day.local_date, 0) + day.minutes > day.balance.day_minutes_snapshot:
-                raise ValidationError(f"The leave request overlaps an approved request on {day.local_date}.")
+        for day in days:
             debits[day.balance_id] -= day.minutes
+        for balance_id, minutes in debits.items():
+            if cls.remaining(balance_id) < -minutes:
+                raise ValidationError("The employee does not have enough leave balance.")
         return debits
 
     @staticmethod
     def _refunds(request):
-        # Earlier approval cycles may have involved other years. Refund only outstanding debits.
         totals = request.entries.values("balance_id").annotate(net=Sum("minutes_delta")).filter(net__lt=0)
         credits = {row["balance_id"]: -row["net"] for row in totals}
         list(AnnualLeaveBalance.objects.select_for_update().filter(id__in=credits).order_by("period_id"))
@@ -293,9 +472,12 @@ class AnnualLeaveService:
             and not (previous == states.APPROVED and target == states.CANCELLED and not own)
         ):
             raise AnnualLeaveConflict("Only pending requests can be reviewed or withdrawn.")
-        reason = cls._reason(
-            reason, required=override or target == states.REJECTED or (target == states.CANCELLED and not own)
+        needs_reason = (
+            (override and target not in (states.REJECTED, states.CANCELLED))
+            or (target == states.REJECTED and not cls.is_admin(member))
+            or (target == states.CANCELLED and not cls.is_admin(member) and not own)
         )
+        reason = cls._reason(reason, required=needs_reason)
         if target == states.PENDING:
             years = {day.local_date.year for day in request.days.all()}
             if len(cls._open_periods(request.employee.workspace, years, True)) != len(years):
@@ -336,18 +518,24 @@ class AnnualLeaveService:
 
     @classmethod
     def approve(cls, request_id, actor, *, workspace=None, updated_at=None):
-        return cls._transition(request_id, actor, AnnualLeaveRequest.Status.APPROVED, "", workspace, updated_at)
+        return cls._transition(
+            request_id, actor, AnnualLeaveRequest.Status.APPROVED, "", workspace, updated_at
+        )
 
     @classmethod
     def reject(cls, request_id, actor, reason="", *, workspace=None, updated_at=None):
-        return cls._transition(request_id, actor, AnnualLeaveRequest.Status.REJECTED, reason, workspace, updated_at)
+        return cls._transition(
+            request_id, actor, AnnualLeaveRequest.Status.REJECTED, reason, workspace, updated_at
+        )
 
     @classmethod
     def cancel(cls, request_id, actor, reason="", *, workspace=None, updated_at=None):
-        return cls._transition(request_id, actor, AnnualLeaveRequest.Status.CANCELLED, reason, workspace, updated_at)
+        return cls._transition(
+            request_id, actor, AnnualLeaveRequest.Status.CANCELLED, reason, workspace, updated_at
+        )
 
     @classmethod
-    def change_status(cls, request_id, actor, status, reason, updated_at, *, workspace=None):
+    def change_status(cls, request_id, actor, status, reason="", updated_at=None, *, workspace=None):
         return cls._transition(request_id, actor, status, reason, workspace, updated_at, override=True)
 
     @classmethod

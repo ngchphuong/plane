@@ -23,6 +23,10 @@ class AnnualLeavePeriod(BaseModel):
     is_default = models.BooleanField(default=False)
     status = models.CharField(max_length=8, choices=Status, default=Status.OPEN)
     default_day_minutes = models.PositiveSmallIntegerField()
+    work_start = models.CharField(max_length=5, default="08:00")
+    lunch_start = models.CharField(max_length=5, default="12:00")
+    lunch_end = models.CharField(max_length=5, default="13:00")
+    work_end = models.CharField(max_length=5, default="17:00")
     working_days = models.JSONField(default=default_working_days)
     holidays = models.JSONField(default=list, blank=True)
     timezone_name = models.CharField(max_length=64)
@@ -73,6 +77,11 @@ class AnnualLeaveRequest(BaseModel):
     cancelled_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="+")
     rejection_reason = models.CharField(max_length=500, blank=True)
     cancellation_reason = models.CharField(max_length=500, blank=True)
+    from_date = models.DateField(null=True, blank=True)
+    from_time = models.CharField(max_length=5, null=True, blank=True)
+    to_date = models.DateField(null=True, blank=True)
+    to_time = models.CharField(max_length=5, null=True, blank=True)
+    working_hours_snapshot = models.JSONField(default=dict, blank=True)
 
     class Meta:
         db_table = "annual_leave_requests"
@@ -104,6 +113,7 @@ class AnnualLeaveRequestDay(BaseModel):
     local_date = models.DateField()
     minutes = models.PositiveSmallIntegerField()
     unit = models.CharField(max_length=10, choices=Unit)
+    segments = models.JSONField(default=list, blank=True)
 
     class Meta:
         db_table = "annual_leave_request_days"

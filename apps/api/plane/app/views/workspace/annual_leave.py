@@ -209,15 +209,13 @@ class AnnualLeaveRequestEndpoint(AnnualLeaveEndpoint):
         return Response(AnnualLeaveRequestSerializer(requests.distinct(), many=True).data)
 
     def post(self, request, slug):
-        result = AnnualLeaveService.create_request(
-            self.workspace, self.actor, request.user, request.data.get("days"), request.data.get("reason")
-        )
+        result = AnnualLeaveService.create_request(self.workspace, self.actor, request.user, request.data)
         return Response(AnnualLeaveRequestSerializer(result).data, status=status.HTTP_201_CREATED)
 
 
 class AnnualLeaveRequestPreviewEndpoint(AnnualLeaveEndpoint):
     def post(self, request, slug):
-        return Response(AnnualLeaveService.preview(self.workspace, self.actor, request.data.get("days")))
+        return Response(AnnualLeaveService.preview(self.workspace, self.actor, request.data))
 
 
 class AnnualLeaveRequestDetailEndpoint(AnnualLeaveEndpoint):
@@ -235,8 +233,7 @@ class AnnualLeaveRequestDetailEndpoint(AnnualLeaveEndpoint):
         result = AnnualLeaveService.edit_request(
             pk,
             request.user,
-            request.data.get("days"),
-            request.data.get("reason"),
+            request.data,
             workspace=self.workspace,
             updated_at=self.revision(),
         )

@@ -6,7 +6,7 @@ from decimal import Decimal
 
 from rest_framework import serializers
 
-from plane.app.services.annual_leave_calendar import validate_calendar
+from plane.app.services.annual_leave_calendar import validate_calendar, validate_working_hours
 from plane.db.models import (
     AnnualLeaveBalance,
     AnnualLeaveLedgerEntry,
@@ -40,6 +40,10 @@ class AnnualLeavePeriodSerializer(BaseSerializer):
     year = serializers.IntegerField(min_value=2000, max_value=9999)
     default_day_hours = hours_field()
     default_day_minutes = serializers.IntegerField(min_value=30, max_value=1440, required=False)
+    work_start = serializers.CharField(max_length=5, required=False)
+    lunch_start = serializers.CharField(max_length=5, required=False)
+    lunch_end = serializers.CharField(max_length=5, required=False)
+    work_end = serializers.CharField(max_length=5, required=False)
 
     class Meta:
         model = AnnualLeavePeriod
@@ -53,6 +57,10 @@ class AnnualLeavePeriodSerializer(BaseSerializer):
             "timezone_name",
             "default_day_minutes",
             "default_day_hours",
+            "work_start",
+            "lunch_start",
+            "lunch_end",
+            "work_end",
             "working_days",
             "holidays",
         ]
@@ -60,6 +68,10 @@ class AnnualLeavePeriodSerializer(BaseSerializer):
         extra_kwargs = {"name": {"required": False}}
 
     def validate(self, attrs):
+        legacy_minutes = None
+        legacy_hours = "default_day_hours" in attrs and not any(
+            key in attrs for key in ("work_start", "lunch_start", "lunch_end", "work_end")
+        )
         if self.instance:
             if "year" in attrs and attrs["year"] != self.instance.year:
                 raise serializers.ValidationError("The year of a leave period cannot change.")
@@ -72,9 +84,18 @@ class AnnualLeavePeriodSerializer(BaseSerializer):
                 raise serializers.ValidationError({"name": "A period name is required."})
             # Clients predating named periods submitted only the year and minutes.
             attrs["name"] = f"Annual Leave {attrs['year']}"
-        if not self.instance or "default_day_hours" in attrs or "default_day_minutes" in attrs:
+        if not self.instance and "default_day_hours" not in attrs and "default_day_minutes" not in attrs:
+            attrs["default_day_minutes"] = 480
+        if "default_day_hours" in attrs:
             attrs["default_day_minutes"] = duration_minutes(attrs, "default_day_hours", "default_day_minutes")
-        return validate_calendar(attrs, self.instance)
+            legacy_minutes = attrs["default_day_minutes"]
+        attrs = validate_calendar(attrs, self.instance)
+        # A settings-only patch must preserve the period's legacy conversion.
+        if not self.instance or any(key in attrs for key in ("work_start", "lunch_start", "lunch_end", "work_end")):
+            attrs = validate_working_hours(attrs, self.instance)
+        if legacy_hours:
+            attrs["default_day_minutes"] = legacy_minutes
+        return attrs
 
 
 class AnnualLeaveDayInputSerializer(serializers.Serializer):
@@ -111,7 +132,7 @@ class AnnualLeaveBalanceChangeSerializer(serializers.Serializer):
 class AnnualLeaveRequestDaySerializer(BaseSerializer):
     class Meta:
         model = AnnualLeaveRequestDay
-        fields = ["id", "request", "balance", "local_date", "minutes", "unit"]
+        fields = ["id", "request", "balance", "local_date", "minutes", "unit", "segments"]
         read_only_fields = fields
 
 
@@ -136,6 +157,11 @@ class AnnualLeaveRequestSerializer(BaseSerializer):
             "cancelled_at",
             "rejection_reason",
             "cancellation_reason",
+            "from_date",
+            "from_time",
+            "to_date",
+            "to_time",
+            "working_hours_snapshot",
         ]
         read_only_fields = fields
 
