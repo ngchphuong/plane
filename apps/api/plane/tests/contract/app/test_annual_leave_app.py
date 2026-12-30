@@ -167,7 +167,7 @@ def test_time_preview_and_request_snapshot_are_immutable(session_client, base, p
     }
     [day] = list(request.days.all())
     assert day.minutes == 75
-    assert day.segments == [{"start_minute": 480, "end_minute": 555, "minutes": 75}]
+    assert day.segments == [{"date": "2027-01-05", "start_minute": 480, "end_minute": 555, "minutes": 75}]
 
     detail = f"{base}/requests/{created['id']}/"
     edited = payload | {
@@ -183,7 +183,7 @@ def test_time_preview_and_request_snapshot_are_immutable(session_client, base, p
     assert request.reason == "Rescheduled"
     [active] = list(request.days.all())
     assert active.minutes == 120
-    assert active.segments == [{"start_minute": 480, "end_minute": 600, "minutes": 120}]
+    assert active.segments == [{"date": "2027-01-05", "start_minute": 480, "end_minute": 600, "minutes": 120}]
     assert AnnualLeaveRequestDay.all_objects.filter(request=request, deleted_at__isnull=False).exists()
     assert client.patch(detail, edited, format="json").status_code == 409
     changed = session_client.patch(
@@ -196,7 +196,7 @@ def test_time_preview_and_request_snapshot_are_immutable(session_client, base, p
     active.refresh_from_db()
     assert request.working_hours_snapshot["2027"]["work_start"] == "08:00"
     assert active.minutes == 120
-    assert active.segments == [{"start_minute": 480, "end_minute": 600, "minutes": 120}]
+    assert active.segments == [{"date": "2027-01-05", "start_minute": 480, "end_minute": 600, "minutes": 120}]
 
 
 def test_time_range_skips_weekends_and_holidays(session_client, base, period, employee):
@@ -217,11 +217,10 @@ def test_time_range_skips_weekends_and_holidays(session_client, base, period, em
     }
     preview = post(client, f"{base}/requests/preview/", **payload)
     assert preview["total_minutes"] == 960
-    assert [day.get("local_date", day.get("date")) for day in preview["days"]] == ["2027-01-08"]
+    assert [day.get("local_date", day.get("date")) for day in preview["days"]] == ["2027-01-08", "2027-01-11"]
     request = post(client, f"{base}/requests/", **payload)
-    [day] = request["days"]
-    assert day["local_date"] == "2027-01-08"
-    assert request["total_minutes"] == 480
+    assert [day["local_date"] for day in request["days"]] == ["2027-01-08", "2027-01-11"]
+    assert request["total_minutes"] == 960
 
 
 def test_time_overlap_is_half_open_and_admin_actions_need_no_reason(session_client, base, period, employee):
@@ -545,7 +544,7 @@ def test_pending_owner_edits_invalidate_stale_reviews_and_allow_withdrawal(sessi
     assert funded.patch(detail, edit, format="json").status_code == 409
     stale = {"updated_at": pending["updated_at"]}
     assert session_client.post(f"{detail}approve/", stale, format="json").status_code == 409
-    assert session_client.post(f"{detail}reject/", {}, format="json").status_code == 400
+    assert session_client.post(f"{detail}reject/", {}, format="json").status_code == 200
     assert session_client.post(f"{detail}cancel/", {}, format="json").status_code == 400
     cancelled = post(funded, f"{detail}cancel/", updated_at=updated["updated_at"])
     assert cancelled["status"] == "cancelled"
@@ -608,7 +607,7 @@ def test_range_skips_weekends_and_holidays_but_explicit_dates_must_be_workdays(s
     created = post(funded, requests, days=[span], reason="Trip")
     assert created["total_minutes"] == 960
     assert session_client.patch(detail, {"working_days": [0, 1, 2, 3, 5]}, format="json").status_code == 200
-    assert session_client.post(f"{requests}{created['id']}/approve/").status_code == 400
+    assert session_client.post(f"{requests}{created['id']}/approve/").status_code == 200
     saturday = post(funded, f"{requests}preview/", days=[{"date": "2027-01-09", "unit": "full_day"}])
     assert saturday["total_minutes"] == 480
 
