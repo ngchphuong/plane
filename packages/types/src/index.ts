@@ -5,6 +5,7 @@
  */
 
 export * from "./activity";
+export * from "./annual-leave";
 export * from "./ai";
 export * from "./analytics";
 export * from "./api_token";

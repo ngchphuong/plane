@@ -36,10 +36,87 @@ from plane.app.views import (
     WorkspaceHomePreferenceViewSet,
     WorkspaceStickyViewSet,
     WorkspaceUserPreferenceViewSet,
+    AnnualLeaveBalanceEndpoint,
+    AnnualLeaveLedgerEndpoint,
+    AnnualLeaveManagerAssignmentDetailEndpoint,
+    AnnualLeaveManagerAssignmentEndpoint,
+    AnnualLeaveOverviewEndpoint,
+    AnnualLeavePeriodCloseEndpoint,
+    AnnualLeavePeriodDetailEndpoint,
+    AnnualLeavePeriodsEndpoint,
+    AnnualLeaveRequestActionEndpoint,
+    AnnualLeaveRequestDetailEndpoint,
+    AnnualLeaveRequestEndpoint,
+    AnnualLeaveRequestPreviewEndpoint,
 )
 
 
 urlpatterns = [
+    path(
+        "workspaces/<str:slug>/annual-leave/overview/",
+        AnnualLeaveOverviewEndpoint.as_view(),
+        name="annual-leave-overview",
+    ),
+    path(
+        "workspaces/<str:slug>/annual-leave/periods/",
+        AnnualLeavePeriodsEndpoint.as_view(),
+        name="annual-leave-periods",
+    ),
+    path(
+        "workspaces/<str:slug>/annual-leave/periods/<uuid:pk>/",
+        AnnualLeavePeriodDetailEndpoint.as_view(),
+        name="annual-leave-period",
+    ),
+    path(
+        "workspaces/<str:slug>/annual-leave/periods/<uuid:pk>/close/",
+        AnnualLeavePeriodCloseEndpoint.as_view(),
+        name="annual-leave-period-close",
+    ),
+    path(
+        "workspaces/<str:slug>/annual-leave/requests/",
+        AnnualLeaveRequestEndpoint.as_view(),
+        name="annual-leave-requests",
+    ),
+    path(
+        "workspaces/<str:slug>/annual-leave/requests/preview/",
+        AnnualLeaveRequestPreviewEndpoint.as_view(),
+        name="annual-leave-request-preview",
+    ),
+    path(
+        "workspaces/<str:slug>/annual-leave/requests/<uuid:pk>/",
+        AnnualLeaveRequestDetailEndpoint.as_view(),
+        name="annual-leave-request",
+    ),
+    path(
+        "workspaces/<str:slug>/annual-leave/requests/<uuid:pk>/<str:action>/",
+        AnnualLeaveRequestActionEndpoint.as_view(),
+        name="annual-leave-request-action",
+    ),
+    path(
+        "workspaces/<str:slug>/annual-leave/balances/",
+        AnnualLeaveBalanceEndpoint.as_view(),
+        name="annual-leave-balances",
+    ),
+    path(
+        "workspaces/<str:slug>/annual-leave/balances/<str:action>/",
+        AnnualLeaveBalanceEndpoint.as_view(),
+        name="annual-leave-balance-action",
+    ),
+    path(
+        "workspaces/<str:slug>/annual-leave/ledger/",
+        AnnualLeaveLedgerEndpoint.as_view(),
+        name="annual-leave-ledger",
+    ),
+    path(
+        "workspaces/<str:slug>/annual-leave/manager-assignments/",
+        AnnualLeaveManagerAssignmentEndpoint.as_view(),
+        name="annual-leave-manager-assignments",
+    ),
+    path(
+        "workspaces/<str:slug>/annual-leave/manager-assignments/<uuid:pk>/",
+        AnnualLeaveManagerAssignmentDetailEndpoint.as_view(),
+        name="annual-leave-manager-assignment",
+    ),
     path(
         "workspace-slug-check/",
         WorkSpaceAvailabilityCheckEndpoint.as_view(),

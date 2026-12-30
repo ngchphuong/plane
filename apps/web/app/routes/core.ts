@@ -67,6 +67,11 @@ export const coreRoutes: RouteConfigEntry[] = [
           route(":workspaceSlug/active-cycles", "./(all)/[workspaceSlug]/(projects)/active-cycles/page.tsx"),
         ]),
 
+        // Annual Leave
+        layout("./(all)/[workspaceSlug]/(projects)/annual-leave/layout.tsx", [
+          route(":workspaceSlug/annual-leave", "./(all)/[workspaceSlug]/(projects)/annual-leave/page.tsx"),
+        ]),
+
         // Analytics
         layout("./(all)/[workspaceSlug]/(projects)/analytics/[tabId]/layout.tsx", [
           route(":workspaceSlug/analytics/:tabId", "./(all)/[workspaceSlug]/(projects)/analytics/[tabId]/page.tsx"),

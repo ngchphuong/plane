@@ -3,6 +3,14 @@
 # See the LICENSE file for details.
 
 from .analytic import AnalyticView
+from .annual_leave import (
+    AnnualLeaveBalance,
+    AnnualLeaveLedgerEntry,
+    AnnualLeaveManagerAssignment,
+    AnnualLeavePeriod,
+    AnnualLeaveRequest,
+    AnnualLeaveRequestDay,
+)
 from .api import APIActivityLog, APIToken
 from .asset import FileAsset
 from .base import BaseModel

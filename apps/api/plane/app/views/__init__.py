@@ -82,6 +82,20 @@ from .workspace.module import WorkspaceModulesEndpoint
 from .workspace.cycle import WorkspaceCyclesEndpoint
 from .workspace.quick_link import QuickLinkViewSet
 from .workspace.sticky import WorkspaceStickyViewSet
+from .workspace.annual_leave import (
+    AnnualLeaveBalanceEndpoint,
+    AnnualLeaveLedgerEndpoint,
+    AnnualLeaveManagerAssignmentDetailEndpoint,
+    AnnualLeaveManagerAssignmentEndpoint,
+    AnnualLeaveOverviewEndpoint,
+    AnnualLeavePeriodCloseEndpoint,
+    AnnualLeavePeriodDetailEndpoint,
+    AnnualLeavePeriodsEndpoint,
+    AnnualLeaveRequestActionEndpoint,
+    AnnualLeaveRequestDetailEndpoint,
+    AnnualLeaveRequestEndpoint,
+    AnnualLeaveRequestPreviewEndpoint,
+)
 
 from .state.base import StateViewSet, IntakeStateEndpoint
 from .view.base import (

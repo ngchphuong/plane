@@ -29,6 +29,14 @@ from .workspace import (
     WorkspaceHomePreferenceSerializer,
     StickySerializer,
 )
+from .annual_leave import (
+    AnnualLeaveBalanceSerializer,
+    AnnualLeaveLedgerEntrySerializer,
+    AnnualLeaveManagerAssignmentSerializer,
+    AnnualLeavePeriodSerializer,
+    AnnualLeaveRequestDaySerializer,
+    AnnualLeaveRequestSerializer,
+)
 from .project import (
     ProjectSerializer,
     ProjectListSerializer,
