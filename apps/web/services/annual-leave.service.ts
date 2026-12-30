@@ -33,6 +33,8 @@ export interface IAnnualLeaveRangePayload {
   from_time: string;
   to_date: string;
   to_time: string;
+  reason?: string;
+  updated_at?: string;
 }
 
 export const pendingCountKey = (slug: string, userId: string) => ["annual-leave-pending", slug, userId] as const;
@@ -126,22 +128,30 @@ export class AnnualLeaveService extends APIService {
     });
   }
 
-  createRequest(payload: IAnnualLeaveDayPayload[] | IAnnualLeaveRangePayload, reason: string) {
+  createRequest(payload: IAnnualLeaveDayPayload[] | IAnnualLeaveRangePayload, reason?: string) {
+    const data = Array.isArray(payload)
+      ? { days: payload, reason }
+      : { ...payload, ...(reason === undefined ? {} : { reason }) };
     return this.send<IAnnualLeaveRequest>("requests/", {
       method: "POST",
-      data: { ...(Array.isArray(payload) ? { days: payload } : payload), reason },
+      data,
     });
   }
 
   updateRequest(
     id: string,
     payload: IAnnualLeaveDayPayload[] | IAnnualLeaveRangePayload,
-    reason: string,
-    updated_at: string
+    reason?: string,
+    updated_at?: string
   ) {
+    const data = {
+      ...(Array.isArray(payload) ? { days: payload } : payload),
+      ...(reason === undefined ? {} : { reason }),
+      ...(updated_at === undefined ? {} : { updated_at }),
+    };
     return this.send<IAnnualLeaveRequest>(`requests/${id}/`, {
       method: "PATCH",
-      data: { ...(Array.isArray(payload) ? { days: payload } : payload), reason, updated_at },
+      data,
     });
   }
 
