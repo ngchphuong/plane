@@ -1,18 +1,19 @@
 # Copyright (c) 2023-present Plane Software, Inc. and contributors
 # SPDX-License-Identifier: AGPL-3.0-only
 # See the LICENSE file for details.
-# ruff: noqa: E501
 
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from django.db.models import Q, Sum
-from django.shortcuts import get_object_or_404
-from rest_framework import status
-from rest_framework.exceptions import ValidationError
+from django.db import transaction
+from django.db.models import F, Q, Sum
+from rest_framework import serializers, status
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
+from rest_framework.generics import get_object_or_404
 from rest_framework.response import Response
 
-from plane.app.serializers import (
+from plane.app.serializers.annual_leave import (
+    AnnualLeaveBalanceChangeSerializer,
     AnnualLeaveBalanceSerializer,
     AnnualLeaveLedgerEntrySerializer,
     AnnualLeaveManagerAssignmentSerializer,
@@ -27,336 +28,247 @@ from plane.db.models import (
     AnnualLeaveManagerAssignment,
     AnnualLeavePeriod,
     AnnualLeaveRequest,
+    AnnualLeaveRequestDay,
     Workspace,
-    WorkspaceMember,
 )
 
 
-def workspace(slug):
-    return get_object_or_404(Workspace, slug=slug)
-
-
-def year_param(request, current_workspace):
-    value = request.query_params.get("year")
-    try:
-        return int(value) if value else datetime.now(ZoneInfo(current_workspace.timezone)).year
-    except (TypeError, ValueError) as exc:
-        raise ValidationError({"year": "Year must be an integer."}) from exc
-
-
-def balance_data(balance):
-    total = AnnualLeaveLedgerEntry.objects.filter(balance=balance).aggregate(total=Sum("minutes_delta"))["total"] or 0
-    granted = (
-        AnnualLeaveLedgerEntry.objects.filter(balance=balance, entry_type__in=["grant", "adjustment"]).aggregate(
-            total=Sum("minutes_delta")
-        )["total"]
-        or 0
+def balances_for(workspace, year):
+    active = Q(entries__deleted_at__isnull=True)
+    granted = active & Q(entries__entry_type__in=["grant", "adjustment"])
+    return (
+        AnnualLeaveBalance.objects.filter(
+            period__workspace=workspace,
+            period__year=year,
+            period__deleted_at__isnull=True,
+            employee__workspace=workspace,
+        )
+        .select_related("employee__member")
+        .annotate(
+            granted_minutes=Sum("entries__minutes_delta", filter=granted, default=0),
+            remaining_minutes=Sum("entries__minutes_delta", filter=active, default=0),
+            used_minutes=F("granted_minutes") - F("remaining_minutes"),
+        )
     )
-    return {
-        **AnnualLeaveBalanceSerializer(balance).data,
-        "granted_minutes": granted,
-        "used_minutes": max(granted - total, 0),
-        "remaining_minutes": total,
-    }
 
 
-class AnnualLeaveOverviewEndpoint(BaseAPIView):
+class AnnualLeaveEndpoint(BaseAPIView):
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        self.workspace = get_object_or_404(Workspace, slug=kwargs["slug"])
+        self.actor = AnnualLeaveService.member(self.workspace, request.user.id)
+        self.periods = AnnualLeavePeriod.objects.filter(workspace=self.workspace)
+        if request.method in ("POST", "PATCH") and not isinstance(request.data, dict):
+            raise ValidationError("Expected a JSON object.")
+
+    def year(self):
+        value = self.request.query_params.get("year")
+        if value is not None:
+            return serializers.IntegerField(min_value=2000, max_value=9999).run_validation(value)
+        default = self.periods.filter(is_default=True).first()
+        return default.year if default else datetime.now(ZoneInfo(self.workspace.timezone)).year
+
+    def require_admin(self):
+        if not AnnualLeaveService.is_admin(self.actor):
+            raise PermissionDenied("Only workspace admins can perform this action.")
+
+    def lock_periods(self):
+        self.require_admin()
+        # The workspace row also serializes two simultaneous first-period creations.
+        Workspace.objects.select_for_update(no_key=True).get(pk=self.workspace.pk)
+
+    def assignments(self):
+        members = AnnualLeaveService.members(self.workspace)
+        assignments = AnnualLeaveManagerAssignment.objects.filter(manager__in=members, employee__in=members)
+        return assignments if AnnualLeaveService.is_admin(self.actor) else assignments.filter(manager=self.actor)
+
+    def requests(self):
+        return (
+            AnnualLeaveRequest.objects.filter(employee__workspace=self.workspace)
+            .select_related("employee__member", "decided_by")
+            .prefetch_related("days")
+        )
+
+
+class AnnualLeaveOverviewEndpoint(AnnualLeaveEndpoint):
     def get(self, request, slug):
-        current_workspace = workspace(slug)
-        employee = AnnualLeaveService.member(current_workspace, request.user.id)
-        year = year_param(request, current_workspace)
-        period = AnnualLeavePeriod.objects.filter(workspace=current_workspace, year=year).first()
-        balance = (
-            AnnualLeaveBalance.objects.filter(period=period, employee=employee).select_related("period").first()
-            if period
-            else None
-        )
-        pending = (
-            AnnualLeaveRequest.objects.filter(
-                employee=employee, status=AnnualLeaveRequest.Status.PENDING, days__balance__period__year=year
-            ).aggregate(total=Sum("days__minutes"))["total"]
-            or 0
-        )
-        result = (
-            balance_data(balance)
-            if balance
-            else {
-                "granted_minutes": 0,
-                "used_minutes": 0,
-                "remaining_minutes": 0,
-                "day_minutes_snapshot": period.default_day_minutes if period else 0,
-            }
-        )
+        year = self.year()
+        period = self.periods.filter(year=year).first()
+        default_minutes = period.default_day_minutes if period else 0
+        balance = balances_for(self.workspace, year).filter(employee=self.actor).first()
+        pending = AnnualLeaveRequestDay.objects.filter(
+            request__employee=self.actor,
+            request__status=AnnualLeaveRequest.Status.PENDING,
+            request__deleted_at__isnull=True,
+            balance__period=period,
+        ).aggregate(total=Sum("minutes", default=0))["total"]
         return Response(
             {
                 "year": year,
                 "period": AnnualLeavePeriodSerializer(period).data if period else None,
-                **result,
+                "day_minutes_snapshot": balance.day_minutes_snapshot if balance else default_minutes,
+                "has_grant": bool(
+                    balance and balance.entries.filter(entry_type=AnnualLeaveLedgerEntry.Kind.GRANT).exists()
+                ),
+                "granted_minutes": balance.granted_minutes if balance else 0,
+                "used_minutes": balance.used_minutes if balance else 0,
+                "remaining_minutes": balance.remaining_minutes if balance else 0,
                 "pending_minutes": pending,
             }
         )
 
 
-class AnnualLeavePeriodsEndpoint(BaseAPIView):
+class AnnualLeavePeriodsEndpoint(AnnualLeaveEndpoint):
     def get(self, request, slug):
-        current_workspace = workspace(slug)
-        AnnualLeaveService.member(current_workspace, request.user.id)
-        return Response(
-            AnnualLeavePeriodSerializer(AnnualLeavePeriod.objects.filter(workspace=current_workspace), many=True).data
-        )
+        return Response(AnnualLeavePeriodSerializer(self.periods, many=True).data)
 
+    @transaction.atomic
     def post(self, request, slug):
-        current_workspace = workspace(slug)
-        actor = AnnualLeaveService.member(current_workspace, request.user.id)
-        if not AnnualLeaveService.is_admin(actor):
-            return Response(
-                {"detail": "Only workspace admins can open a leave period."}, status=status.HTTP_403_FORBIDDEN
-            )
-        try:
-            year, minutes = int(request.data["year"]), int(request.data["default_day_minutes"])
-        except (KeyError, TypeError, ValueError):
-            return Response(
-                {"detail": "year and default_day_minutes are required integers."}, status=status.HTTP_400_BAD_REQUEST
-            )
-        if year < 2000 or year > 9999:
-            return Response({"detail": "year must be between 2000 and 9999."}, status=status.HTTP_400_BAD_REQUEST)
-        if minutes < AnnualLeaveService.MINUTE_STEP or minutes > 1440 or minutes % AnnualLeaveService.MINUTE_STEP:
-            return Response(
-                {"detail": "default_day_minutes must be 30 to 1440 minutes in 30-minute steps."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        if AnnualLeavePeriod.objects.filter(workspace=current_workspace, year=year).exists():
-            return Response({"detail": "This leave period already exists."}, status=status.HTTP_400_BAD_REQUEST)
-        period = AnnualLeavePeriod.objects.create(
-            workspace=current_workspace,
-            year=year,
-            default_day_minutes=minutes,
-            timezone_name=current_workspace.timezone,
-            created_by_id=request.user.id,
-        )
-        return Response(AnnualLeavePeriodSerializer(period).data, status=status.HTTP_201_CREATED)
+        self.lock_periods()
+        serializer = AnnualLeavePeriodSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        if self.periods.filter(year=data["year"]).exists():
+            raise ValidationError("This leave period already exists.")
+        make_default = data.get("is_default") or not self.periods.filter(is_default=True).exists()
+        if make_default:
+            self.periods.filter(is_default=True).update(is_default=False)
+        serializer.save(workspace=self.workspace, timezone_name=self.workspace.timezone, is_default=make_default)
+        return Response(serializer.data, status=status.HTTP_201_CREATED)
 
 
-class AnnualLeavePeriodDetailEndpoint(BaseAPIView):
+class AnnualLeavePeriodDetailEndpoint(AnnualLeaveEndpoint):
+    @transaction.atomic
     def patch(self, request, slug, pk):
-        current_workspace = workspace(slug)
-        actor = AnnualLeaveService.member(current_workspace, request.user.id)
-        if not AnnualLeaveService.is_admin(actor):
-            return Response(
-                {"detail": "Only workspace admins can update a leave period."}, status=status.HTTP_403_FORBIDDEN
-            )
-        period = get_object_or_404(AnnualLeavePeriod, pk=pk, workspace=current_workspace)
-        if "default_day_minutes" in request.data:
-            value = int(request.data["default_day_minutes"])
-            if value < AnnualLeaveService.MINUTE_STEP or value > 1440 or value % AnnualLeaveService.MINUTE_STEP:
-                return Response(
-                    {"detail": "default_day_minutes must be 30 to 1440 minutes in 30-minute steps."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            if AnnualLeaveBalance.objects.filter(period=period).exists():
-                return Response(
-                    {"detail": "The day conversion is locked after leave is granted."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            period.default_day_minutes = value
-        period.save(update_fields=["default_day_minutes", "updated_at", "updated_by"])
-        return Response(AnnualLeavePeriodSerializer(period).data)
+        self.lock_periods()
+        period = get_object_or_404(self.periods, pk=pk)
+        serializer = AnnualLeavePeriodSerializer(period, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        if serializer.validated_data.get("is_default"):
+            self.periods.filter(is_default=True).exclude(pk=pk).update(is_default=False)
+        serializer.save()
+        return Response(serializer.data)
 
 
-class AnnualLeavePeriodCloseEndpoint(BaseAPIView):
+class AnnualLeavePeriodCloseEndpoint(AnnualLeaveEndpoint):
+    @transaction.atomic
     def post(self, request, slug, pk):
-        current_workspace = workspace(slug)
-        actor = AnnualLeaveService.member(current_workspace, request.user.id)
-        if not AnnualLeaveService.is_admin(actor):
-            return Response(
-                {"detail": "Only workspace admins can close a leave period."}, status=status.HTTP_403_FORBIDDEN
-            )
-        period = get_object_or_404(AnnualLeavePeriod, pk=pk, workspace=current_workspace)
+        self.lock_periods()
+        period = get_object_or_404(self.periods.select_for_update(), pk=pk)
+        if period.is_default:
+            raise ValidationError("Choose another default period before closing this one.")
+        if AnnualLeaveRequestDay.objects.filter(
+            balance__period=period, request__status=AnnualLeaveRequest.Status.PENDING, request__deleted_at__isnull=True
+        ).exists():
+            raise ValidationError("Resolve pending requests before closing this period.")
         period.status = AnnualLeavePeriod.Status.CLOSED
         period.save(update_fields=["status", "updated_at", "updated_by"])
         return Response(AnnualLeavePeriodSerializer(period).data)
 
 
-class AnnualLeaveRequestEndpoint(BaseAPIView):
+class AnnualLeaveRequestEndpoint(AnnualLeaveEndpoint):
     def get(self, request, slug):
-        current_workspace = workspace(slug)
-        actor = AnnualLeaveService.member(current_workspace, request.user.id)
-        query = Q(employee=actor) | Q(
-            employee_id__in=AnnualLeaveManagerAssignment.objects.filter(manager=actor).values("employee_id")
-        )
-        if AnnualLeaveService.is_admin(actor):
-            query = Q()
-        requests = (
-            AnnualLeaveRequest.objects.filter(query)
-            .select_related("employee__member")
-            .prefetch_related("days")
-            .distinct()
-        )
-        if request.query_params.get("year"):
-            requests = requests.filter(days__balance__period__year=int(request.query_params["year"])).distinct()
+        scope = request.query_params.get("scope", "mine")
+        requests = self.requests().filter(days__balance__period__year=self.year(), days__deleted_at__isnull=True)
+        if scope == "approvals":
+            employees = AnnualLeaveService.managed_members(self.actor)
+            if not AnnualLeaveService.is_admin(self.actor) and not employees.exists():
+                raise PermissionDenied("Only leave leads and workspace admins can review requests.")
+            requests = requests.filter(employee__in=employees, status=AnnualLeaveRequest.Status.PENDING).exclude(
+                employee=self.actor
+            )
+        elif scope == "mine":
+            requests = requests.filter(employee=self.actor)
+        else:
+            raise ValidationError("Unknown request scope.")
         if request.query_params.get("status"):
             requests = requests.filter(status=request.query_params["status"])
-        return Response(AnnualLeaveRequestSerializer(requests, many=True).data)
+        return Response(AnnualLeaveRequestSerializer(requests.distinct(), many=True).data)
 
     def post(self, request, slug):
-        current_workspace = workspace(slug)
-        employee = AnnualLeaveService.member(current_workspace, request.user.id)
-        leave_request = AnnualLeaveService.create_request(
-            current_workspace, employee, request.user, request.data.get("days")
-        )
-        leave_request = (
-            AnnualLeaveRequest.objects.select_related("employee__member")
-            .prefetch_related("days")
-            .get(pk=leave_request.id)
-        )
-        return Response(AnnualLeaveRequestSerializer(leave_request).data, status=status.HTTP_201_CREATED)
+        result = AnnualLeaveService.create_request(self.workspace, self.actor, request.user, request.data.get("days"))
+        return Response(AnnualLeaveRequestSerializer(result).data, status=status.HTTP_201_CREATED)
 
 
-class AnnualLeaveRequestPreviewEndpoint(BaseAPIView):
+class AnnualLeaveRequestPreviewEndpoint(AnnualLeaveEndpoint):
     def post(self, request, slug):
-        current_workspace = workspace(slug)
-        AnnualLeaveService.member(current_workspace, request.user.id)
-        return Response(AnnualLeaveService.preview(current_workspace, request.data.get("days")))
+        return Response(AnnualLeaveService.preview(self.workspace, self.actor, request.data.get("days")))
 
 
-class AnnualLeaveRequestDetailEndpoint(BaseAPIView):
+class AnnualLeaveRequestDetailEndpoint(AnnualLeaveEndpoint):
     def get(self, request, slug, pk):
-        current_workspace = workspace(slug)
-        actor = AnnualLeaveService.member(current_workspace, request.user.id)
-        leave_request = get_object_or_404(
-            AnnualLeaveRequest.objects.select_related("employee__member").prefetch_related("days"), pk=pk
+        pending = Q(
+            employee__in=AnnualLeaveService.managed_members(self.actor), status=AnnualLeaveRequest.Status.PENDING
         )
-        if leave_request.employee_id != actor.id and not (
-            AnnualLeaveService.is_admin(actor) or AnnualLeaveService.manages(actor, leave_request.employee)
-        ):
-            return Response({"detail": "You do not have access to this request."}, status=status.HTTP_403_FORBIDDEN)
-        return Response(AnnualLeaveRequestSerializer(leave_request).data)
+        item = get_object_or_404(self.requests().filter(Q(employee=self.actor) | pending), pk=pk)
+        return Response(AnnualLeaveRequestSerializer(item).data)
 
 
-class AnnualLeaveRequestActionEndpoint(BaseAPIView):
+class AnnualLeaveRequestActionEndpoint(AnnualLeaveEndpoint):
     def post(self, request, slug, pk, action):
-        current_workspace = workspace(slug)
-        AnnualLeaveService.member(current_workspace, request.user.id)
+        reason = serializers.CharField(allow_blank=True, max_length=500).run_validation(request.data.get("reason", ""))
         if action == "approve":
-            result = AnnualLeaveService.approve(pk, request.user)
+            result = AnnualLeaveService.approve(pk, request.user, workspace=self.workspace)
         elif action == "reject":
-            result = AnnualLeaveService.reject(pk, request.user, str(request.data.get("reason", "")))
+            result = AnnualLeaveService.reject(pk, request.user, reason, workspace=self.workspace)
         elif action == "cancel":
-            result = AnnualLeaveService.cancel(pk, request.user, str(request.data.get("reason", "")))
+            result = AnnualLeaveService.cancel(pk, request.user, reason, workspace=self.workspace)
         else:
-            return Response({"detail": "Unsupported request action."}, status=status.HTTP_404_NOT_FOUND)
-        result = (
-            AnnualLeaveRequest.objects.select_related("employee__member").prefetch_related("days").get(pk=result.id)
-        )
+            raise NotFound("Unsupported request action.")
         return Response(AnnualLeaveRequestSerializer(result).data)
 
 
-class AnnualLeaveBalanceEndpoint(BaseAPIView):
-    def get(self, request, slug):
-        current_workspace = workspace(slug)
-        actor = AnnualLeaveService.member(current_workspace, request.user.id)
-        query = Q(employee=actor) | Q(
-            employee_id__in=AnnualLeaveManagerAssignment.objects.filter(manager=actor).values("employee_id")
+class AnnualLeaveBalanceEndpoint(AnnualLeaveEndpoint):
+    def get(self, request, slug, action=None):
+        if action:
+            raise NotFound()
+        balances = balances_for(self.workspace, self.year()).filter(
+            employee__in=AnnualLeaveService.managed_members(self.actor)
         )
-        if AnnualLeaveService.is_admin(actor):
-            query = Q()
-        balances = (
-            AnnualLeaveBalance.objects.filter(
-                period__workspace=current_workspace, period__year=year_param(request, current_workspace)
-            )
-            .filter(query)
-            .select_related("employee__member", "period")
-        )
-        return Response([balance_data(balance) for balance in balances])
+        return Response(AnnualLeaveBalanceSerializer(balances, many=True).data)
 
-    def post(self, request, slug, action):
-        current_workspace = workspace(slug)
-        try:
-            employee = WorkspaceMember.objects.get(
-                pk=request.data["employee_id"], workspace=current_workspace, is_active=True
-            )
-            period = AnnualLeaveService.period(current_workspace, int(request.data["year"]), open_only=True)
-            minutes = int(request.data["minutes"])
-        except (KeyError, TypeError, ValueError, WorkspaceMember.DoesNotExist):
-            return Response(
-                {"detail": "employee_id, year and minutes are required."}, status=status.HTTP_400_BAD_REQUEST
-            )
+    def post(self, request, slug, action=None):
         if action not in {"grant", "adjust"}:
-            return Response({"detail": "Unsupported balance action."}, status=status.HTTP_404_NOT_FOUND)
+            raise NotFound("Unsupported balance action.")
+        serializer = AnnualLeaveBalanceChangeSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        employee = get_object_or_404(AnnualLeaveService.members(self.workspace), pk=data.pop("employee_id"))
+        period = AnnualLeaveService.period(self.workspace, data.pop("year"), open_only=True)
         balance = AnnualLeaveService.grant(
-            current_workspace,
-            employee,
-            request.user,
-            period,
-            minutes,
-            str(request.data.get("reason", "")),
-            request.data.get("idempotency_key"),
-            action == "adjust",
+            self.workspace, employee, request.user, period, adjustment=action == "adjust", **data
         )
-        return Response(
-            balance_data(AnnualLeaveBalance.objects.select_related("employee__member", "period").get(pk=balance.id))
-        )
+        updated = balances_for(self.workspace, period.year).get(pk=balance.id)
+        return Response(AnnualLeaveBalanceSerializer(updated).data)
 
 
-class AnnualLeaveLedgerEndpoint(BaseAPIView):
+class AnnualLeaveLedgerEndpoint(AnnualLeaveEndpoint):
     def get(self, request, slug):
-        current_workspace = workspace(slug)
-        actor = AnnualLeaveService.member(current_workspace, request.user.id)
-        query = Q(balance__employee=actor) | Q(
-            balance__employee_id__in=AnnualLeaveManagerAssignment.objects.filter(manager=actor).values("employee_id")
-        )
-        if AnnualLeaveService.is_admin(actor):
-            query = Q()
-        entries = (
-            AnnualLeaveLedgerEntry.objects.filter(
-                balance__period__workspace=current_workspace,
-                balance__period__year=year_param(request, current_workspace),
-            )
-            .filter(query)
-            .select_related("actor", "balance", "request")
-        )
+        entries = AnnualLeaveLedgerEntry.objects.filter(
+            balance__employee=self.actor, balance__period__workspace=self.workspace, balance__period__year=self.year()
+        ).select_related("actor")
         return Response(AnnualLeaveLedgerEntrySerializer(entries, many=True).data)
 
 
-class AnnualLeaveManagerAssignmentEndpoint(BaseAPIView):
+class AnnualLeaveManagerAssignmentEndpoint(AnnualLeaveEndpoint):
     def get(self, request, slug):
-        current_workspace = workspace(slug)
-        actor = AnnualLeaveService.member(current_workspace, request.user.id)
-        query = Q() if AnnualLeaveService.is_admin(actor) else Q(manager=actor)
-        assignments = (
-            AnnualLeaveManagerAssignment.objects.filter(manager__workspace=current_workspace)
-            .filter(query)
-            .select_related("manager__member", "employee__member")
-        )
+        assignments = self.assignments().select_related("manager__member", "employee__member")
         return Response(AnnualLeaveManagerAssignmentSerializer(assignments, many=True).data)
 
     def post(self, request, slug):
-        current_workspace = workspace(slug)
-        actor = AnnualLeaveService.member(current_workspace, request.user.id)
-        if not AnnualLeaveService.is_admin(actor):
-            return Response(
-                {"detail": "Only workspace admins can assign leave managers."}, status=status.HTTP_403_FORBIDDEN
-            )
-        manager = get_object_or_404(
-            WorkspaceMember, pk=request.data.get("manager_id"), workspace=current_workspace, is_active=True
-        )
-        employee = get_object_or_404(
-            WorkspaceMember, pk=request.data.get("employee_id"), workspace=current_workspace, is_active=True
-        )
-        assignment, _ = AnnualLeaveManagerAssignment.objects.get_or_create(
-            manager=manager, employee=employee, defaults={"created_by_id": request.user.id}
-        )
+        self.require_admin()
+        members = AnnualLeaveService.members(self.workspace)
+        manager = get_object_or_404(members, pk=request.data.get("manager_id"))
+        employee = get_object_or_404(members, pk=request.data.get("employee_id"))
+        if manager == employee:
+            raise ValidationError("A leave lead cannot manage themselves.")
+        assignment, _ = AnnualLeaveManagerAssignment.objects.get_or_create(manager=manager, employee=employee)
         return Response(AnnualLeaveManagerAssignmentSerializer(assignment).data, status=status.HTTP_201_CREATED)
 
 
-class AnnualLeaveManagerAssignmentDetailEndpoint(BaseAPIView):
+class AnnualLeaveManagerAssignmentDetailEndpoint(AnnualLeaveEndpoint):
     def delete(self, request, slug, pk):
-        current_workspace = workspace(slug)
-        actor = AnnualLeaveService.member(current_workspace, request.user.id)
-        if not AnnualLeaveService.is_admin(actor):
-            return Response(
-                {"detail": "Only workspace admins can remove leave managers."}, status=status.HTTP_403_FORBIDDEN
-            )
-        assignment = get_object_or_404(AnnualLeaveManagerAssignment, pk=pk, manager__workspace=current_workspace)
+        self.require_admin()
+        assignment = get_object_or_404(self.assignments(), pk=pk)
         assignment.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)

@@ -4,6 +4,8 @@
  * See the LICENSE file for details.
  */
 
+import type { IUserLite } from "./users";
+
 export type TAnnualLeavePeriodStatus = "open" | "closed";
 export type TAnnualLeaveRequestStatus = "pending" | "approved" | "rejected" | "cancelled";
 export type TAnnualLeaveRequestUnit = "full_day" | "half_day" | "hours";
@@ -11,7 +13,9 @@ export type TAnnualLeaveRequestUnit = "full_day" | "half_day" | "hours";
 export interface IAnnualLeavePeriod {
   id: string;
   workspace: string;
+  name: string;
   year: number;
+  is_default: boolean;
   status: TAnnualLeavePeriodStatus;
   default_day_minutes: number;
   timezone_name: string;
@@ -19,41 +23,40 @@ export interface IAnnualLeavePeriod {
 
 export interface IAnnualLeaveRequestDay {
   id: string;
-  request: string;
-  period: string;
+  balance: string;
   local_date: string;
   minutes: number;
   unit: TAnnualLeaveRequestUnit;
-  day_minutes_basis: number;
 }
 
 export interface IAnnualLeaveRequest {
   id: string;
-  employee: { id: string; display_name?: string; first_name?: string; last_name?: string; email?: string };
+  employee: IUserLite;
   status: TAnnualLeaveRequestStatus;
   total_minutes: number;
-  submitted_at: string;
+  created_at: string;
+  decided_by: IUserLite | null;
   days: IAnnualLeaveRequestDay[];
 }
 
-export interface IAnnualLeaveOverview {
-  year: number;
-  period: IAnnualLeavePeriod | null;
+interface IAnnualLeaveTotals {
   granted_minutes: number;
   used_minutes: number;
   remaining_minutes: number;
-  pending_minutes: number;
   day_minutes_snapshot: number;
 }
 
-export interface IAnnualLeaveBalance {
+export interface IAnnualLeaveOverview extends IAnnualLeaveTotals {
+  year: number;
+  period: IAnnualLeavePeriod | null;
+  has_grant: boolean;
+  pending_minutes: number;
+}
+
+export interface IAnnualLeaveBalance extends IAnnualLeaveTotals {
   id: string;
   period: string;
-  employee: { id: string; display_name?: string; first_name?: string; last_name?: string; email?: string };
-  granted_minutes: number;
-  used_minutes: number;
-  remaining_minutes: number;
-  day_minutes_snapshot: number;
+  employee: IUserLite;
 }
 
 export interface IAnnualLeaveLedgerEntry {
@@ -62,7 +65,8 @@ export interface IAnnualLeaveLedgerEntry {
   request: string | null;
   entry_type: "grant" | "adjustment" | "deduction" | "refund";
   minutes_delta: number;
-  actor: { id: string; first_name?: string; last_name?: string; email?: string } | null;
+  actor: IUserLite | null;
+  reason: string;
   created_at: string;
 }
 
@@ -74,6 +78,6 @@ export interface IAnnualLeavePreview {
 
 export interface IAnnualLeaveManagerAssignment {
   id: string;
-  manager: { id: string; display_name?: string; first_name?: string; last_name?: string; email?: string };
-  employee: { id: string; display_name?: string; first_name?: string; last_name?: string; email?: string };
+  manager: IUserLite;
+  employee: IUserLite;
 }

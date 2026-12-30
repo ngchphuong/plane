@@ -4,136 +4,131 @@
  * See the LICENSE file for details.
  */
 
+import { isAxiosError } from "axios";
+import type { AxiosRequestConfig } from "axios";
 import { API_BASE_URL } from "@plane/constants";
 import type {
   IAnnualLeaveBalance,
+  IAnnualLeaveLedgerEntry,
+  IAnnualLeaveManagerAssignment,
   IAnnualLeaveOverview,
   IAnnualLeavePeriod,
   IAnnualLeavePreview,
   IAnnualLeaveRequest,
-  IAnnualLeaveManagerAssignment,
-  IAnnualLeaveLedgerEntry,
+  TAnnualLeaveRequestUnit,
 } from "@plane/types";
 import { APIService } from "@/services/api.service";
 
 export interface IAnnualLeaveDayPayload {
   date: string;
-  unit: "full_day" | "half_day" | "hours";
-  minutes?: number;
+  unit: TAnnualLeaveRequestUnit;
+  hours?: number;
+}
+
+interface IPeriodInput {
+  name: string;
+  year: number;
+  default_day_hours: number;
+  is_default: boolean;
+}
+
+interface IBalanceChange {
+  employee_id: string;
+  year: number;
+  days: number;
+  reason: string;
+  idempotency_key: string;
+}
+
+// Validation errors for a multi-day request are grouped by day, then field.
+function validationMessage(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  if (value && typeof value === "object") {
+    for (const field of Object.values(value)) {
+      const message = validationMessage(field);
+      if (message) return message;
+    }
+  }
 }
 
 export class AnnualLeaveService extends APIService {
-  constructor() {
+  private readonly path: string;
+
+  constructor(workspaceSlug: string) {
     super(API_BASE_URL);
+    this.path = `/api/workspaces/${encodeURIComponent(workspaceSlug)}/annual-leave/`;
   }
 
-  async getOverview(workspaceSlug: string, year: number): Promise<IAnnualLeaveOverview> {
-    return this.get(`/api/workspaces/${workspaceSlug}/annual-leave/overview/`, { params: { year } })
-      .then((response) => response?.data)
-      .catch((error) => {
-        throw error?.response?.data;
-      });
+  private async send<T>(path: string, config: AxiosRequestConfig = {}): Promise<T> {
+    try {
+      const response = await this.request({ url: this.path + path, ...config });
+      return response.data;
+    } catch (error) {
+      const body = isAxiosError(error) && error.response?.data;
+      if (body && typeof body === "object") {
+        const message = validationMessage(body);
+        if (message) throw new Error(message, { cause: error });
+      }
+      throw error;
+    }
   }
 
-  async getPeriods(workspaceSlug: string): Promise<IAnnualLeavePeriod[]> {
-    return this.get(`/api/workspaces/${workspaceSlug}/annual-leave/periods/`)
-      .then((response) => response?.data)
-      .catch((error) => {
-        throw error?.response?.data;
-      });
+  getPeriods() {
+    return this.send<IAnnualLeavePeriod[]>("periods/");
   }
 
-  async openPeriod(workspaceSlug: string, year: number, defaultDayMinutes: number): Promise<IAnnualLeavePeriod> {
-    return this.post(`/api/workspaces/${workspaceSlug}/annual-leave/periods/`, {
-      year,
-      default_day_minutes: defaultDayMinutes,
-    })
-      .then((response) => response?.data)
-      .catch((error) => {
-        throw error?.response?.data;
-      });
+  openPeriod(data: IPeriodInput) {
+    return this.send<IAnnualLeavePeriod>("periods/", { method: "POST", data });
   }
 
-  async previewRequest(workspaceSlug: string, days: IAnnualLeaveDayPayload[]): Promise<IAnnualLeavePreview> {
-    return this.post(`/api/workspaces/${workspaceSlug}/annual-leave/requests/preview/`, { days })
-      .then((response) => response?.data)
-      .catch((error) => {
-        throw error?.response?.data;
-      });
+  updatePeriod(id: string, data: Partial<Omit<IPeriodInput, "year">>) {
+    return this.send<IAnnualLeavePeriod>(`periods/${id}/`, { method: "PATCH", data });
   }
 
-  async createRequest(workspaceSlug: string, days: IAnnualLeaveDayPayload[]): Promise<IAnnualLeaveRequest> {
-    return this.post(`/api/workspaces/${workspaceSlug}/annual-leave/requests/`, { days })
-      .then((response) => response?.data)
-      .catch((error) => {
-        throw error?.response?.data;
-      });
+  getOverview(year: number) {
+    return this.send<IAnnualLeaveOverview>("overview/", { params: { year } });
   }
 
-  async getRequests(workspaceSlug: string, year: number): Promise<IAnnualLeaveRequest[]> {
-    return this.get(`/api/workspaces/${workspaceSlug}/annual-leave/requests/`, { params: { year } })
-      .then((response) => response?.data)
-      .catch((error) => {
-        throw error?.response?.data;
-      });
+  getRequests(year: number, scope?: "approvals") {
+    return this.send<IAnnualLeaveRequest[]>("requests/", { params: { year, scope } });
   }
 
-  async requestAction(workspaceSlug: string, requestId: string, action: "approve" | "reject" | "cancel") {
-    return this.post(`/api/workspaces/${workspaceSlug}/annual-leave/requests/${requestId}/${action}/`, {})
-      .then((response) => response?.data)
-      .catch((error) => {
-        throw error?.response?.data;
-      });
+  previewRequest(days: IAnnualLeaveDayPayload[]) {
+    return this.send<IAnnualLeavePreview>("requests/preview/", { method: "POST", data: { days } });
   }
 
-  async getBalances(workspaceSlug: string, year: number): Promise<IAnnualLeaveBalance[]> {
-    return this.get(`/api/workspaces/${workspaceSlug}/annual-leave/balances/`, { params: { year } })
-      .then((response) => response?.data)
-      .catch((error) => {
-        throw error?.response?.data;
-      });
+  createRequest(days: IAnnualLeaveDayPayload[]) {
+    return this.send<IAnnualLeaveRequest>("requests/", { method: "POST", data: { days } });
   }
 
-  async grantBalance(workspaceSlug: string, payload: Record<string, unknown>) {
-    return this.post(`/api/workspaces/${workspaceSlug}/annual-leave/balances/grant/`, payload)
-      .then((response) => response?.data)
-      .catch((error) => {
-        throw error?.response?.data;
-      });
+  requestAction(id: string, action: "approve" | "reject" | "cancel", reason = "") {
+    return this.send<IAnnualLeaveRequest>(`requests/${id}/${action}/`, { method: "POST", data: { reason } });
   }
 
-  async adjustBalance(workspaceSlug: string, payload: Record<string, unknown>) {
-    return this.post(`/api/workspaces/${workspaceSlug}/annual-leave/balances/adjust/`, payload)
-      .then((response) => response?.data)
-      .catch((error) => {
-        throw error?.response?.data;
-      });
+  getLedger(year: number) {
+    return this.send<IAnnualLeaveLedgerEntry[]>("ledger/", { params: { year } });
   }
 
-  async getManagerAssignments(workspaceSlug: string): Promise<IAnnualLeaveManagerAssignment[]> {
-    return this.get(`/api/workspaces/${workspaceSlug}/annual-leave/manager-assignments/`)
-      .then((response) => response?.data)
-      .catch((error) => {
-        throw error?.response?.data;
-      });
+  getBalances(year: number) {
+    return this.send<IAnnualLeaveBalance[]>("balances/", { params: { year } });
   }
 
-  async getLedger(workspaceSlug: string, year: number): Promise<IAnnualLeaveLedgerEntry[]> {
-    return this.get(`/api/workspaces/${workspaceSlug}/annual-leave/ledger/`, { params: { year } })
-      .then((response) => response?.data)
-      .catch((error) => {
-        throw error?.response?.data;
-      });
+  changeBalance(action: "grant" | "adjust", data: IBalanceChange) {
+    return this.send<IAnnualLeaveBalance>(`balances/${action}/`, { method: "POST", data });
   }
 
-  async createManagerAssignment(workspaceSlug: string, managerId: string, employeeId: string) {
-    return this.post(`/api/workspaces/${workspaceSlug}/annual-leave/manager-assignments/`, {
-      manager_id: managerId,
-      employee_id: employeeId,
-    })
-      .then((response) => response?.data)
-      .catch((error) => {
-        throw error?.response?.data;
-      });
+  getManagerAssignments() {
+    return this.send<IAnnualLeaveManagerAssignment[]>("manager-assignments/");
+  }
+
+  createManagerAssignment(managerId: string, employeeId: string) {
+    return this.send<IAnnualLeaveManagerAssignment>("manager-assignments/", {
+      method: "POST",
+      data: { manager_id: managerId, employee_id: employeeId },
+    });
+  }
+
+  removeManagerAssignment(id: string) {
+    return this.send<void>(`manager-assignments/${id}/`, { method: "DELETE" });
   }
 }

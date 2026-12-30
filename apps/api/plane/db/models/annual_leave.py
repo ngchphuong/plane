@@ -16,6 +16,8 @@ class AnnualLeavePeriod(BaseModel):
 
     workspace = models.ForeignKey("db.Workspace", on_delete=models.CASCADE)
     year = models.PositiveSmallIntegerField()
+    name = models.CharField(max_length=120)
+    is_default = models.BooleanField(default=False)
     status = models.CharField(max_length=8, choices=Status, default=Status.OPEN)
     default_day_minutes = models.PositiveSmallIntegerField()
     timezone_name = models.CharField(max_length=64)
@@ -25,6 +27,11 @@ class AnnualLeavePeriod(BaseModel):
         ordering = ("-year",)
         constraints = [
             models.UniqueConstraint(fields=["workspace", "year"], name="leave_workspace_year"),
+            models.UniqueConstraint(
+                fields=["workspace"],
+                condition=Q(is_default=True, deleted_at__isnull=True),
+                name="leave_workspace_default",
+            ),
             models.CheckConstraint(condition=Q(year__range=(2000, 9999)), name="leave_valid_year"),
             models.CheckConstraint(condition=Q(default_day_minutes__range=(30, 1440)), name="leave_valid_day"),
         ]
