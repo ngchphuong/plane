@@ -234,6 +234,10 @@ class AnnualLeaveService:
             if not incoming.segments and not existing.segments:
                 continue
             # A ranged request cannot safely overlap a legacy request with unknown times.
+            if not incoming.segments and not existing.segments:
+                # Legacy V3 requests may contain multiple hour entries on one date.
+                # Their original payload has no interval data to compare.
+                continue
             if not incoming.segments or not existing.segments:
                 raise ValidationError(f"The leave request overlaps an approved request on {existing.local_date}.")
             incoming_intervals = [
