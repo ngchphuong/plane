@@ -28,8 +28,10 @@ export type TNotificationIssueLite = {
 };
 
 export type TNotificationData = {
-  issue: TNotificationIssueLite | undefined;
-  issue_activity: {
+  year?: number;
+  tab?: "approvals" | "history";
+  issue?: TNotificationIssueLite;
+  issue_activity?: {
     id: string | undefined;
     actor: string | undefined;
     field: string | undefined;

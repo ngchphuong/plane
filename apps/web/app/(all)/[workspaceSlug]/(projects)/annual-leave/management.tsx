@@ -5,9 +5,10 @@
  */
 
 import { useState } from "react";
-import useSWR from "swr";
+import useSWR, { useSWRConfig } from "swr";
 import { v4 as uuid } from "uuid";
 import { Button } from "@makeplane/propel/components/button";
+import { Checkbox } from "@makeplane/propel/components/checkbox";
 import { ComboboxField } from "@makeplane/propel/components/combobox-field";
 import { InputField } from "@makeplane/propel/components/input-field";
 import { SelectField } from "@makeplane/propel/components/select-field";
@@ -85,7 +86,136 @@ export function Management({ api, period, admin, scope, workspaceSlug, assignmen
         )}
       </section>
       {admin && <Assignments members={members} assignments={assignments} api={api} refresh={refresh} />}
+      {admin && period.status === "open" && <LeaveCalendar api={api} period={period} scope={scope} />}
     </div>
+  );
+}
+
+function holidayRows(period: IAnnualLeavePeriod) {
+  return period.holidays.map((item) => ({ ...item, id: item.date }));
+}
+
+function LeaveCalendar({ api, period, scope }: Pick<Props, "api" | "period" | "scope">) {
+  const { t, currentLocale } = useTranslation();
+  const { mutate } = useSWRConfig();
+  const { busy, error, run } = useLeaveAction();
+  const [workingDays, setWorkingDays] = useState(period.working_days);
+  const [holidays, setHolidays] = useState(() => holidayRows(period));
+  const [saved, setSaved] = useState(false);
+  const weekdays = new Intl.DateTimeFormat(currentLocale, { weekday: "long" });
+  const dates = holidays.map(({ date }) => date).filter(Boolean);
+  const duplicate = new Set(dates).size !== dates.length;
+  const valid = workingDays.length && !duplicate && holidays.every(({ date, name }) => date && name.trim());
+
+  return (
+    <form
+      className="space-y-5 rounded-lg border border-subtle p-4 sm:p-5"
+      onChange={() => setSaved(false)}
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!valid) return;
+        void run(async () => {
+          const updated = await api.updatePeriod(period.id, {
+            working_days: workingDays,
+            holidays: holidays.map(({ date, name }) => ({ date, name })),
+          });
+          setHolidays(holidayRows(updated));
+          setWorkingDays(updated.working_days);
+          await mutate([scope, "periods"]);
+          setSaved(true);
+        });
+      }}
+    >
+      <fieldset disabled={busy} className="space-y-3">
+        <legend className="text-base font-semibold">{t("annual_leave.working_days")}</legend>
+        <p className="text-secondary">{t("annual_leave.calendar_hint", { year: period.year })}</p>
+        <div className="flex flex-wrap gap-4">
+          {Array.from({ length: 7 }, (_, day) => (
+            <Checkbox
+              key={day}
+              label={weekdays.format(new Date(2024, 0, 1 + day))}
+              checked={workingDays.includes(day)}
+              onCheckedChange={(checked) => {
+                setSaved(false);
+                setWorkingDays(checked ? [...workingDays, day] : workingDays.filter((item) => item !== day));
+              }}
+            />
+          ))}
+        </div>
+      </fieldset>
+      <fieldset disabled={busy} className="space-y-3">
+        <legend className="text-base font-semibold">{t("annual_leave.holidays")}</legend>
+        {holidays.map(({ id, date, name }, index) => (
+          <div className="flex flex-wrap items-end gap-3" key={id}>
+            <InputField
+              label={t("annual_leave.holiday_date")}
+              orientation="vertical"
+              size="xl"
+              type="date"
+              required
+              min={`${period.year}-01-01`}
+              max={`${period.year}-12-31`}
+              value={date}
+              onChange={(event) =>
+                setHolidays(holidays.map((item, i) => (i === index ? { ...item, date: event.target.value } : item)))
+              }
+            />
+            <div className="min-w-40 flex-1">
+              <InputField
+                label={t("annual_leave.holiday_name")}
+                orientation="vertical"
+                size="xl"
+                maxLength={120}
+                required
+                value={name}
+                onChange={(event) =>
+                  setHolidays(holidays.map((item, i) => (i === index ? { ...item, name: event.target.value } : item)))
+                }
+              />
+            </div>
+            <Button
+              type="button"
+              label={t("remove")}
+              variant="ghost"
+              size="sm"
+              stretch="auto"
+              onClick={() => {
+                setSaved(false);
+                setHolidays(holidays.filter((_, i) => i !== index));
+              }}
+            />
+          </div>
+        ))}
+        {duplicate && (
+          <p role="alert" className="text-danger-primary">
+            {t("annual_leave.duplicate_holiday")}
+          </p>
+        )}
+        <Button
+          type="button"
+          size="sm"
+          stretch="auto"
+          variant="secondary"
+          label={t("annual_leave.add_holiday")}
+          onClick={() => {
+            setSaved(false);
+            setHolidays([...holidays, { id: uuid(), date: "", name: "" }]);
+          }}
+        />
+      </fieldset>
+      {error}
+      <div className="flex items-center justify-end gap-3">
+        {saved && <p role="status">{t("annual_leave.calendar_saved")}</p>}
+        <Button
+          type="submit"
+          variant="primary"
+          size="md"
+          stretch="auto"
+          label={t("annual_leave.save_calendar")}
+          disabled={busy || !valid}
+        />
+      </div>
+    </form>
   );
 }
 

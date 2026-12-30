@@ -41,6 +41,7 @@ from plane.app.views import (
     AnnualLeaveManagerAssignmentDetailEndpoint,
     AnnualLeaveManagerAssignmentEndpoint,
     AnnualLeaveOverviewEndpoint,
+    AnnualLeavePendingCountEndpoint,
     AnnualLeavePeriodCloseEndpoint,
     AnnualLeavePeriodDetailEndpoint,
     AnnualLeavePeriodsEndpoint,
@@ -71,6 +72,11 @@ urlpatterns = [
         "workspaces/<str:slug>/annual-leave/periods/<uuid:pk>/close/",
         AnnualLeavePeriodCloseEndpoint.as_view(),
         name="annual-leave-period-close",
+    ),
+    path(
+        "workspaces/<str:slug>/annual-leave/pending-count/",
+        AnnualLeavePendingCountEndpoint.as_view(),
+        name="annual-leave-pending-count",
     ),
     path(
         "workspaces/<str:slug>/annual-leave/requests/",

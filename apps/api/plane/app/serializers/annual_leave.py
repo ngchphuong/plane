@@ -6,6 +6,7 @@ from decimal import Decimal
 
 from rest_framework import serializers
 
+from plane.app.services.annual_leave_calendar import validate_calendar
 from plane.db.models import (
     AnnualLeaveBalance,
     AnnualLeaveLedgerEntry,
@@ -13,6 +14,7 @@ from plane.db.models import (
     AnnualLeavePeriod,
     AnnualLeaveRequest,
     AnnualLeaveRequestDay,
+    AnnualLeaveRequestEvent,
 )
 
 from .base import BaseSerializer
@@ -51,6 +53,8 @@ class AnnualLeavePeriodSerializer(BaseSerializer):
             "timezone_name",
             "default_day_minutes",
             "default_day_hours",
+            "working_days",
+            "holidays",
         ]
         read_only_fields = ["workspace", "status", "timezone_name"]
         extra_kwargs = {"name": {"required": False}}
@@ -70,7 +74,7 @@ class AnnualLeavePeriodSerializer(BaseSerializer):
             attrs["name"] = f"Annual Leave {attrs['year']}"
         if not self.instance or "default_day_hours" in attrs or "default_day_minutes" in attrs:
             attrs["default_day_minutes"] = duration_minutes(attrs, "default_day_hours", "default_day_minutes")
-        return attrs
+        return validate_calendar(attrs, self.instance)
 
 
 class AnnualLeaveDayInputSerializer(serializers.Serializer):
@@ -81,8 +85,18 @@ class AnnualLeaveDayInputSerializer(serializers.Serializer):
 
     def validate(self, attrs):
         if attrs["unit"] == AnnualLeaveRequestDay.Unit.HOURS:
-            attrs["minutes"] = duration_minutes(attrs, "hours", "minutes")
+            if "hours" in attrs or "minutes" not in attrs:
+                attrs["minutes"] = duration_minutes(attrs, "hours", "minutes")
         return attrs
+
+
+class AnnualLeaveRequestEventSerializer(BaseSerializer):
+    actor = UserLiteSerializer(read_only=True)
+
+    class Meta:
+        model = AnnualLeaveRequestEvent
+        fields = ["id", "actor", "created_at", "from_status", "to_status", "reason"]
+        read_only_fields = fields
 
 
 class AnnualLeaveBalanceChangeSerializer(serializers.Serializer):
@@ -113,7 +127,9 @@ class AnnualLeaveRequestSerializer(BaseSerializer):
             "employee",
             "status",
             "days",
+            "reason",
             "created_at",
+            "updated_at",
             "decided_by",
             "decided_at",
             "cancelled_by",

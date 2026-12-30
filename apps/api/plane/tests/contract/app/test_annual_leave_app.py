@@ -7,7 +7,7 @@ from uuid import uuid4
 import pytest
 from rest_framework.test import APIClient
 
-from plane.db.models import AnnualLeavePeriod, WorkspaceMember
+from plane.db.models import AnnualLeavePeriod, Notification, WorkspaceMember
 from plane.tests.factories import WorkspaceFactory, WorkspaceMemberFactory
 
 pytestmark = [pytest.mark.contract, pytest.mark.django_db]
@@ -101,12 +101,17 @@ def test_grant_snapshot_drives_adjustment_preview_and_pending_totals(session_cli
         {"date": "2027-01-06", "unit": "half_day"},
         {"date": "2027-01-07", "unit": "hours", "hours": 2.5},
     ]
-    for invalid in ([days[0], days[0]], [days[-1] | {"hours": 1.25}], [days[-1] | {"hours": 9}]):
-        assert client.post(f"{base}/requests/", {"days": invalid}, format="json").status_code == 400
+    for invalid in ([days[0], days[0]], [days[-1] | {"hours": 0}], [days[-1] | {"hours": 9}]):
+        assert client.post(f"{base}/requests/", {"days": invalid, "reason": "Trip"}, format="json").status_code == 400
     preview = post(client, f"{base}/requests/preview/", days=days)
     assert [day["minutes"] for day in preview["days"]] == [480, 240, 150]
-    assert preview["breakdown_by_year"] == [{"year": 2027, "minutes": 870}]
-    request = post(client, f"{base}/requests/", days=days)
+    [breakdown] = preview["breakdown_by_year"]
+    assert breakdown["year"] == 2027
+    assert breakdown["minutes"] == 870
+    assert breakdown["day_minutes_snapshot"] == 480
+    assert breakdown["remaining_minutes"] == 5520
+    assert breakdown["after_minutes"] == 4650
+    request = post(client, f"{base}/requests/", days=days, reason="Trip")
     assert request["status"] == "pending"
     assert request["total_minutes"] == preview["total_minutes"] == 870
     overview = client.get(f"{base}/overview/?year=2027").json()
@@ -123,13 +128,18 @@ def test_cross_year_preview_and_pending_use_each_granted_conversion(session_clie
     client = client_for(employee)
     requests = f"{base}/requests/"
     post(session_client, f"{base}/balances/grant/", employee_id=str(employee.id), year=2027, days=1)
-    assert client.post(requests, {"days": days}, format="json").status_code == 400
+    assert client.post(requests, {"days": days, "reason": "Trip"}, format="json").status_code == 400
     assert client.get(f"{requests}?year=2027").json() == []
     post(session_client, f"{base}/balances/grant/", employee_id=str(employee.id), year=2028, days=1)
+    span = {"date": "2027-01-01", "end_date": "2028-01-01", "unit": "full_day"}
+    assert post(client, f"{requests}preview/", days=[span])["total_minutes"] == 261 * 480
+    too_long = {"days": [span | {"end_date": "2028-01-02"}]}
+    assert client.post(f"{requests}preview/", too_long, format="json").status_code == 400
     preview = post(client, f"{requests}preview/", days=days)
-    assert preview["breakdown_by_year"] == [{"year": 2027, "minutes": 480}, {"year": 2028, "minutes": 225}]
-    request = post(client, requests, days=days)
+    assert {row["year"]: row["minutes"] for row in preview["breakdown_by_year"]} == {2027: 480, 2028: 225}
+    request = post(client, requests, days=days, reason="Trip")
     assert request["total_minutes"] == 705
+    assert session_client.get(f"{base}/pending-count/").json() == {"count": 1}
     for year, pending in [(2027, 480), (2028, 225)]:
         assert client.get(f"{base}/overview/?year={year}").json()["pending_minutes"] == pending
         assert [r["id"] for r in client.get(f"{requests}?year={year}").json()] == [request["id"]]
@@ -140,6 +150,7 @@ def test_guest_or_inactive_admin_has_no_access(base, workspace, role, active):
     client = client_for(WorkspaceMemberFactory(workspace=workspace, role=role, is_active=active))
     assert client.get(f"{base}/periods/").status_code == 403
     assert client.get(f"{base}/requests/?year=2027").status_code == 403
+    assert client.get(f"{base}/pending-count/").status_code == 403
     assert client.get(f"{base}/ledger/?year=2027").status_code == 403
 
 
@@ -148,10 +159,13 @@ def test_admin_history_and_ledger_stay_personal(session_client, base, period, em
     days = [{"date": "2027-02-01", "unit": "full_day"}]
     for person in (admin, employee):
         post(session_client, f"{base}/balances/grant/", employee_id=str(person.pk), year=2027, days=2)
-    mine = post(session_client, f"{base}/requests/", days=days)
+    mine = post(session_client, f"{base}/requests/", days=days, reason="Trip")
     client = client_for(employee)
-    team = post(client, f"{base}/requests/", days=days)
+    team = post(client, f"{base}/requests/", days=days, reason="Trip")
     assert session_client.post(f"{base}/requests/{mine['id']}/approve/").status_code == 403
+    change = {"status": "approved", "updated_at": mine["updated_at"], "reason": "Confirmed"}
+    assert session_client.post(f"{base}/requests/{mine['id']}/status/", change, format="json").status_code == 403
+    assert session_client.get(f"{base}/pending-count/").json() == {"count": 1}
     approvals = f"{base}/requests/?year=2027&scope=approvals"
     assert [r["id"] for r in session_client.get(approvals).json()] == [team["id"]]
     assert client.get(approvals).status_code == 403
@@ -195,19 +209,32 @@ def test_lead_can_grant_and_review_only_assigned_people(session_client, base, pe
     assert [b["employee"]["id"] for b in balances] == [str(employee.member_id)]
 
     days = [{"date": "2027-01-05", "unit": "half_day"}]
-    assigned = post(client_for(employee), f"{base}/requests/", days=days)
-    unrelated = post(client_for(other), f"{base}/requests/", days=days)
+    assigned = post(client_for(employee), f"{base}/requests/", days=days, reason="Trip")
+    unrelated = post(client_for(other), f"{base}/requests/", days=days, reason="Trip")
     queue = lead.get(f"{base}/requests/?scope=approvals&year=2027").json()
     assert [r["id"] for r in queue] == [assigned["id"]]
+    count_url = f"{base}/pending-count/"
+    assert session_client.get(count_url).json() == {"count": 2}
+    assert lead.get(count_url).json() == {"count": 1}
+    assert client_for(employee).get(count_url).json() == {"count": 0}
     assert lead.get(f"{base}/requests/?year=2027").json() == []
     assert lead.get(f"{base}/ledger/?year=2027").json() == []
     assert lead.post(f"{base}/requests/{unrelated['id']}/approve/").status_code in (403, 404)
+    assert lead.get(f"{base}/requests/{unrelated['id']}/").status_code in (403, 404)
+    change = {"status": "cancelled", "updated_at": assigned["updated_at"], "reason": "Correction"}
+    for action in ("cancel", "status"):
+        assert lead.post(f"{base}/requests/{assigned['id']}/{action}/", change, format="json").status_code == 403
     rejected = post(lead, f"{base}/requests/{assigned['id']}/reject/", reason="Coverage")
     assert rejected["status"] == "rejected"
+    post(session_client, f"{base}/requests/{unrelated['id']}/approve/")
+    history = f"{base}/requests/?scope=history&year=2027"
+    assert [r["id"] for r in lead.get(history).json()] == [assigned["id"]]
+    assert lead.get(count_url).json() == {"count": 0}
     assert client_for(employee).get(f"{base}/overview/?year=2027").json()["remaining_minutes"] == 960
 
     assert session_client.delete(f"{assignments}{assignment['id']}/").status_code == 204
     assert lead.get(f"{base}/requests/?scope=approvals&year=2027").status_code == 403
+    assert lead.get(history).status_code == 403
 
 
 def test_request_actions_cannot_cross_workspaces_even_for_shared_admin(
@@ -215,13 +242,218 @@ def test_request_actions_cannot_cross_workspaces_even_for_shared_admin(
 ):
     post(session_client, f"{base}/balances/grant/", employee_id=str(employee.id), year=2027, days=1)
     days = [{"date": "2027-03-01", "unit": "full_day"}]
-    request = post(client_for(employee), f"{base}/requests/", days=days)
+    request = post(client_for(employee), f"{base}/requests/", days=days, reason="Trip")
     other = WorkspaceFactory(owner=workspace.owner)
     WorkspaceMemberFactory(workspace=other, member=workspace.owner, role=20)
     requests = f"/api/workspaces/{other.slug}/annual-leave/requests/"
     assert session_client.get(f"{requests}?year=2027&scope=approvals").json() == []
     detail = f"{requests}{request['id']}/"
     assert session_client.get(detail).status_code in (403, 404)
-    for action in ("approve", "reject", "cancel"):
-        assert session_client.post(f"{detail}{action}/").status_code in (403, 404)
+    payload = {"reason": "Changed plans", "updated_at": request["updated_at"]}
+    assert session_client.patch(detail, payload | {"days": days}, format="json").status_code in (403, 404)
+    for action in ("approve", "reject", "cancel", "status"):
+        data = payload | {"status": "approved"} if action == "status" else payload
+        assert session_client.post(f"{detail}{action}/", data, format="json").status_code in (403, 404)
     assert client_for(employee).get(f"{base}/requests/{request['id']}/").json()["status"] == "pending"
+
+
+@pytest.fixture
+def funded(session_client, base, period, employee):
+    post(session_client, f"{base}/balances/grant/", employee_id=str(employee.pk), year=2027, days=12)
+    return client_for(employee)
+
+
+@pytest.fixture
+def pending(funded, base):
+    return post(funded, f"{base}/requests/", days=[{"date": "2027-01-05", "unit": "full_day"}], reason="Trip")
+
+
+def test_admin_status_cycles_balance_and_audit_each_transition_once(session_client, base, funded, pending, workspace):
+    detail = f"{base}/requests/{pending['id']}/"
+    status_url = f"{detail}status/"
+    overview = f"{base}/overview/?year=2027"
+    assert funded.get(overview).json()["remaining_minutes"] == 96 * 60
+    initial = {"status": "approved", "updated_at": pending["updated_at"], "reason": "Confirmed"}
+    for invalid in ({"reason": " "}, {"updated_at": None}, {"status": "unknown"}):
+        assert session_client.post(status_url, initial | invalid, format="json").status_code == 400
+    assert funded.post(status_url, initial, format="json").status_code == 403
+    current = pending
+    changes = [
+        ("approved", 88),
+        ("rejected", 96),
+        ("approved", 88),
+        ("pending", 96),
+        ("approved", 88),
+        ("cancelled", 96),
+    ]
+    for target, hours in changes:
+        payload = {"status": target, "updated_at": current["updated_at"], "reason": f"Correction to {target}"}
+        current = post(session_client, status_url, **payload)
+        assert current["status"] == target
+        assert session_client.post(status_url, payload, format="json").status_code == 409
+        if target == "rejected":
+            assert session_client.post(status_url, initial, format="json").status_code == 409
+        assert funded.get(overview).json()["remaining_minutes"] == hours * 60
+    reopen = initial | {"updated_at": current["updated_at"]}
+    assert session_client.post(status_url, reopen, format="json").status_code in (400, 409)
+    timeline = funded.get(detail).json()["timeline"]
+    assert sorted(event["to_status"] for event in timeline) == sorted(["pending", *[s for s, _ in changes]])
+    for event in timeline:
+        if event["from_status"]:
+            assert event["actor"]["id"] == str(workspace.owner_id)
+            assert event["reason"] == f"Correction to {event['to_status']}"
+    transactions = funded.get(f"{base}/ledger/?year=2027").json()
+    assert (
+        sorted(entry["minutes_delta"] for entry in transactions if entry["request"] == pending["id"])
+        == [-480] * 3 + [480] * 3
+    )
+
+
+def test_pending_owner_edits_invalidate_stale_reviews_and_allow_withdrawal(session_client, funded, base, pending):
+    detail = f"{base}/requests/{pending['id']}/"
+    edit = {
+        "days": [{"date": "2027-01-06", "unit": "hours", "minutes": 77}],
+        "reason": "Rescheduled",
+        "updated_at": pending["updated_at"],
+    }
+    assert session_client.patch(detail, edit, format="json").status_code in (403, 404)
+    response = funded.patch(detail, edit, format="json")
+    assert response.status_code == 200
+    updated = response.json()
+    assert updated["total_minutes"] == 77
+    assert updated["reason"] == edit["reason"]
+    assert updated["days"][0]["local_date"] == "2027-01-06"
+    assert funded.patch(detail, edit, format="json").status_code == 409
+    stale = {"updated_at": pending["updated_at"]}
+    assert session_client.post(f"{detail}approve/", stale, format="json").status_code == 409
+    assert session_client.post(f"{detail}reject/", {}, format="json").status_code == 400
+    assert session_client.post(f"{detail}cancel/", {}, format="json").status_code == 400
+    cancelled = post(funded, f"{detail}cancel/", updated_at=updated["updated_at"])
+    assert cancelled["status"] == "cancelled"
+    assert session_client.get(detail).status_code == 404
+    assert funded.get(detail).json()["status"] == "cancelled"
+    assert not Notification.objects.filter(entity_name="annual_leave", entity_identifier=pending["id"]).exists()
+    assert session_client.get(f"{base}/requests/?scope=history&year=2027").json() == []
+    assert session_client.get(f"{base}/pending-count/").json() == {"count": 0}
+    assert [r["status"] for r in funded.get(f"{base}/requests/?year=2027").json()] == ["cancelled"]
+    assert funded.get(f"{base}/overview/?year=2027").json()["remaining_minutes"] == 5760
+
+
+def test_approved_request_read_only_for_owner(session_client, funded, base, pending):
+    detail = f"{base}/requests/{pending['id']}/"
+    approved = post(session_client, f"{detail}approve/", updated_at=pending["updated_at"])
+    payload = {"updated_at": approved["updated_at"], "reason": "Updated"}
+    assert funded.post(f"{detail}cancel/", payload, format="json").status_code in (403, 409)
+    payload["days"] = [{"date": "2027-01-06", "unit": "half_day"}]
+    assert funded.patch(detail, payload, format="json").status_code in (403, 409)
+    assert funded.get(f"{base}/overview/?year=2027").json()["remaining_minutes"] == 5280
+    assert [r["id"] for r in session_client.get(f"{base}/requests/?scope=history&year=2027").json()] == [pending["id"]]
+    result = post(session_client, f"{detail}cancel/", reason="No longer needed")
+    assert result["status"] == "cancelled"
+    assert [r["status"] for r in session_client.get(f"{base}/requests/?scope=history&year=2027").json()] == [
+        "cancelled"
+    ]
+    assert funded.get(f"{base}/overview/?year=2027").json()["remaining_minutes"] == 5760
+
+
+def test_range_skips_weekends_and_holidays_but_explicit_dates_must_be_workdays(session_client, base, period, funded):
+    assert period["working_days"] == [0, 1, 2, 3, 4]
+    assert period["holidays"] == []
+    detail = f"{base}/periods/{period['id']}/"
+    holiday = {"date": "2027-01-11", "name": "Office closed"}
+    for invalid in (
+        {"working_days": []},
+        {"working_days": [1, 1]},
+        {"working_days": [7]},
+        {"holidays": [holiday, holiday]},
+        {"holidays": [holiday | {"name": "Invalid\x00name"}]},
+        {"holidays": [holiday | {"date": "2027-02-30"}]},
+        {"holidays": [holiday | {"date": "2028-01-11"}]},
+    ):
+        assert session_client.patch(detail, invalid, format="json").status_code == 400
+    assert session_client.patch(detail, {"holidays": [holiday]}, format="json").status_code == 200
+    requests = f"{base}/requests/"
+    span = {"date": "2027-01-08", "end_date": "2027-01-12", "unit": "full_day"}
+    preview = post(funded, f"{requests}preview/", days=[span])
+    assert [day["date"] for day in preview["days"]] == ["2027-01-08", "2027-01-12"]
+    assert preview["total_minutes"] == 960
+    invalid_spans = [
+        [{"date": "2027-01-09", "unit": "full_day"}],
+        [{"date": "2027-01-11", "unit": "full_day"}],
+        [span | {"date": "2027-01-09", "end_date": "2027-01-11"}],
+        [span | {"end_date": "2027-01-07"}],
+        [span, {"date": "2027-01-08", "unit": "half_day"}],
+    ]
+    for days in invalid_spans:
+        assert funded.post(requests, {"days": days, "reason": "Trip"}, format="json").status_code == 400
+    created = post(funded, requests, days=[span], reason="Trip")
+    assert created["total_minutes"] == 960
+    assert session_client.patch(detail, {"working_days": [0, 1, 2, 3, 5]}, format="json").status_code == 200
+    assert session_client.post(f"{requests}{created['id']}/approve/").status_code == 400
+    saturday = post(funded, f"{requests}preview/", days=[{"date": "2027-01-09", "unit": "full_day"}])
+    assert saturday["total_minutes"] == 480
+
+
+def test_reason_and_whole_minutes_required_and_overdraw_blocks_submit_and_edit(session_client, base, funded, employee):
+    requests = f"{base}/requests/"
+    day = {"date": "2027-02-01", "unit": "hours", "minutes": 1}
+    for reason in ("", "   ", "a" * 501):
+        assert funded.post(requests, {"days": [day], "reason": reason}, format="json").status_code == 400
+    assert funded.post(requests, {"days": [day]}, format="json").status_code == 400
+    for minutes in (-1, 0, 0.5, 481):
+        payload = {"days": [day | {"minutes": minutes}], "reason": "Trip"}
+        assert funded.post(requests, payload, format="json").status_code == 400
+    post(
+        session_client,
+        f"{base}/balances/adjust/",
+        employee_id=str(employee.id),
+        year=2027,
+        days=-11.5,
+        reason="Correction",
+    )
+    too_much = {"days": [day | {"minutes": 241}], "reason": "Trip"}
+    preview = post(funded, f"{requests}preview/", days=too_much["days"])
+    assert preview["breakdown_by_year"][0]["after_minutes"] == -1
+    assert funded.post(requests, too_much, format="json").status_code == 400
+    created = post(funded, requests, days=[day], reason="Trip")
+    detail = f"{requests}{created['id']}/"
+    assert funded.patch(detail, too_much, format="json").status_code == 400
+    assert funded.get(detail).json()["total_minutes"] == 1
+    assert funded.get(f"{base}/overview/?year=2027").json()["pending_minutes"] == 1
+
+
+def test_notifications_route_to_active_reviewers_then_employee_without_private_reasons(
+    workspace, base, session_client, employee, funded
+):
+    manager = WorkspaceMemberFactory(workspace=workspace, role=15)
+    WorkspaceMemberFactory(workspace=workspace, role=15)
+    WorkspaceMemberFactory(workspace=workspace, role=20, is_active=False)
+    post(session_client, f"{base}/manager-assignments/", manager_id=str(manager.id), employee_id=str(employee.id))
+    payload = {"days": [{"date": "2027-02-01", "unit": "half_day"}], "reason": "Private absence reason"}
+    request = post(funded, f"{base}/requests/", **payload)
+    notices = Notification.objects.filter(
+        workspace=workspace, entity_identifier=request["id"], entity_name="annual_leave"
+    )
+    reviewers = [workspace.owner_id, manager.member_id]
+    assert sorted(notices.values_list("receiver_id", flat=True)) == sorted(reviewers)
+    previous = list(notices.values_list("id", flat=True))
+    inbox = f"/api/workspaces/{workspace.slug}/users/notifications/"
+    [approval] = session_client.get(inbox).json()
+    assert approval["entity_name"] == "annual_leave"
+    assert approval["entity_identifier"] == request["id"]
+    detail = f"{base}/requests/{request['id']}/"
+    edit = funded.patch(detail, payload | {"reason": "Private absence rescheduled"}, format="json")
+    assert edit.status_code == 200
+    assert not notices.filter(id__in=previous).exists()
+    assert sorted(notices.values_list("receiver_id", flat=True)) == sorted(reviewers)
+    for notice in notices.values():
+        assert "Private" not in str(notice)
+        assert notice["project_id"] is None
+        assert notice["data"] == {"year": 2027, "tab": "approvals"}
+    post(client_for(manager), f"{detail}reject/", reason="Private rejection reason")
+    assert session_client.get(inbox).json() == []
+    decision = notices.values().get()
+    assert decision["receiver_id"] == employee.member_id
+    assert decision["data"] == {"year": 2027, "tab": "history"}
+    assert "Private" not in str(decision)
+    assert [row["id"] for row in funded.get(inbox).json()] == [str(decision["id"])]

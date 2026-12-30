@@ -5,6 +5,9 @@
 from django.conf import settings
 from django.db import models
 from django.db.models import F, Q
+from django.utils import timezone
+
+from plane.app.services.annual_leave_calendar import default_working_days
 
 from .base import BaseModel
 
@@ -20,6 +23,8 @@ class AnnualLeavePeriod(BaseModel):
     is_default = models.BooleanField(default=False)
     status = models.CharField(max_length=8, choices=Status, default=Status.OPEN)
     default_day_minutes = models.PositiveSmallIntegerField()
+    working_days = models.JSONField(default=default_working_days)
+    holidays = models.JSONField(default=list, blank=True)
     timezone_name = models.CharField(max_length=64)
 
     class Meta:
@@ -60,6 +65,7 @@ class AnnualLeaveRequest(BaseModel):
         CANCELLED = "cancelled"
 
     employee = models.ForeignKey("db.WorkspaceMember", on_delete=models.CASCADE, related_name="leave_requests")
+    reason = models.CharField(max_length=500, blank=True)
     status = models.CharField(max_length=10, choices=Status, default=Status.PENDING)
     decided_at = models.DateTimeField(null=True)
     decided_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="+")
@@ -72,6 +78,19 @@ class AnnualLeaveRequest(BaseModel):
         db_table = "annual_leave_requests"
         ordering = ("-created_at",)
         indexes = [models.Index(fields=["employee", "status"])]
+
+
+class AnnualLeaveRequestEvent(BaseModel):
+    request = models.ForeignKey(AnnualLeaveRequest, on_delete=models.CASCADE, related_name="events")
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True)
+    created_at = models.DateTimeField(default=timezone.now, editable=False)
+    from_status = models.CharField(max_length=10, choices=AnnualLeaveRequest.Status, null=True)
+    to_status = models.CharField(max_length=10, choices=AnnualLeaveRequest.Status)
+    reason = models.CharField(max_length=500, blank=True)
+
+    class Meta:
+        db_table = "annual_leave_request_events"
+        ordering = ("created_at",)
 
 
 class AnnualLeaveRequestDay(BaseModel):
@@ -91,7 +110,9 @@ class AnnualLeaveRequestDay(BaseModel):
         ordering = ("local_date",)
         indexes = [models.Index(fields=["balance", "local_date"])]
         constraints = [
-            models.UniqueConstraint(fields=["request", "local_date"], name="leave_request_date"),
+            models.UniqueConstraint(
+                fields=["request", "local_date"], condition=Q(deleted_at__isnull=True), name="leave_request_date"
+            ),
             models.CheckConstraint(condition=Q(minutes__range=(1, 1440)), name="leave_day_minutes"),
         ]
 
@@ -105,6 +126,7 @@ class AnnualLeaveLedgerEntry(BaseModel):
 
     balance = models.ForeignKey(AnnualLeaveBalance, on_delete=models.CASCADE, related_name="entries")
     request = models.ForeignKey(AnnualLeaveRequest, on_delete=models.CASCADE, null=True, related_name="entries")
+    event = models.ForeignKey(AnnualLeaveRequestEvent, on_delete=models.CASCADE, null=True, related_name="entries")
     entry_type = models.CharField(max_length=10, choices=Kind)
     minutes_delta = models.IntegerField()
     actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True)
@@ -116,7 +138,7 @@ class AnnualLeaveLedgerEntry(BaseModel):
         ordering = ("-created_at",)
         constraints = [
             models.UniqueConstraint(fields=["balance"], condition=Q(entry_type="grant"), name="leave_initial_grant"),
-            models.UniqueConstraint(fields=["balance", "request", "entry_type"], name="leave_single_posting"),
+            models.UniqueConstraint(fields=["balance", "event"], name="leave_single_event_posting"),
             models.UniqueConstraint(fields=["balance", "idempotency_key"], name="leave_idempotent_change"),
             models.CheckConstraint(
                 condition=(

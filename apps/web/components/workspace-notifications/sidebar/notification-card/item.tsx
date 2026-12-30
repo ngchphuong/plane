@@ -6,6 +6,7 @@
 
 import { useState } from "react";
 import { observer } from "mobx-react";
+import Link from "next/link";
 import { ClockOutline } from "@makeplane/propel/icons";
 // plane imports
 import { Avatar } from "@makeplane/propel/components/avatar";
@@ -42,7 +43,7 @@ export const NotificationItem = observer(function NotificationItem(props: TNotif
   const isUnread = notification.read_at === null;
   const workspace = getWorkspaceBySlug(workspaceSlug);
 
-  const notificationField = notification?.data?.issue_activity.field || undefined;
+  const notificationField = notification?.data?.issue_activity?.field || undefined;
   const notificationTriggeredBy = notification.triggered_by_details || undefined;
 
   const handleNotificationIssuePeekOverview = async () => {
@@ -66,6 +67,52 @@ export const NotificationItem = observer(function NotificationItem(props: TNotif
       }
     }
   };
+
+  if (
+    notification?.entity_name === "annual_leave" &&
+    notification.entity_identifier &&
+    notification.data?.year &&
+    notification.data.tab
+  ) {
+    const query = new URLSearchParams({
+      year: String(notification.data.year),
+      tab: notification.data.tab,
+      request: notification.entity_identifier,
+    });
+    return (
+      <Row className="group relative flex items-center gap-2 border-b border-subtle py-4">
+        {isUnread && <span className="absolute left-2 size-1.5 rounded-full bg-accent-primary" />}
+        <Link
+          href={`/${workspaceSlug}/annual-leave/?${query}`}
+          className="min-w-0 flex-1 space-y-1"
+          onClick={() => {
+            if (isUnread) void markNotificationAsRead(workspaceSlug).catch(console.error);
+          }}
+        >
+          <div className={isUnread ? "text-body-xs-semibold text-primary" : "text-body-xs-regular text-secondary"}>
+            {notification.title}
+          </div>
+          <div className="text-caption-sm-regular text-tertiary">
+            {[
+              notificationTriggeredBy?.display_name,
+              notification.data.year,
+              notification.created_at && calculateTimeAgo(notification.created_at),
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </div>
+        </Link>
+        <NotificationOption
+          workspaceSlug={workspaceSlug}
+          notificationId={notificationId}
+          isSnoozeStateModalOpen={isSnoozeStateModalOpen}
+          setIsSnoozeStateModalOpen={setIsSnoozeStateModalOpen}
+          customSnoozeModal={customSnoozeModal}
+          setCustomSnoozeModal={setCustomSnoozeModal}
+        />
+      </Row>
+    );
+  }
 
   if (!workspaceSlug || !notificationId || !notification?.id || !notificationField || !workspace?.id || !projectId)
     return <></>;

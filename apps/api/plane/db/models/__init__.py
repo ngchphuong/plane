@@ -10,6 +10,7 @@ from .annual_leave import (
     AnnualLeavePeriod,
     AnnualLeaveRequest,
     AnnualLeaveRequestDay,
+    AnnualLeaveRequestEvent,
 )
 from .api import APIActivityLog, APIToken
 from .asset import FileAsset

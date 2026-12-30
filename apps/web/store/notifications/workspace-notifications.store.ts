@@ -141,9 +141,9 @@ export class WorkspaceNotificationStore implements IWorkspaceNotificationStore {
           }
         } else {
           if (this.filters.snoozed) {
-            return n.snoozed_till ? true : false;
+            return Boolean(n.snoozed_till);
           } else if (this.filters.archived) {
-            return n.archived_at ? true : false;
+            return Boolean(n.archived_at);
           } else {
             return true;
           }
@@ -348,6 +348,15 @@ export class WorkspaceNotificationStore implements IWorkspaceNotificationStore {
         const { results, ...paginationInfo } = notificationResponse;
         runInAction(() => {
           if (results) {
+            // Withdrawn and resolved requests disappear from the API, so merging alone leaves stale approval links.
+            if (queryParamType !== ENotificationQueryParamType.NEXT) {
+              const workspaceId = this.store.workspaceRoot.getWorkspaceBySlug(workspaceSlug)?.id;
+              for (const notice of Object.values(this.notifications)) {
+                if (notice.workspace === workspaceId && notice.sender === "leave_approval") {
+                  delete this.notifications[notice.id];
+                }
+              }
+            }
             this.mutateNotifications(results);
           }
           set(this, "paginationInfo", paginationInfo);

@@ -88,6 +88,7 @@ from .workspace.annual_leave import (
     AnnualLeaveManagerAssignmentDetailEndpoint,
     AnnualLeaveManagerAssignmentEndpoint,
     AnnualLeaveOverviewEndpoint,
+    AnnualLeavePendingCountEndpoint,
     AnnualLeavePeriodCloseEndpoint,
     AnnualLeavePeriodDetailEndpoint,
     AnnualLeavePeriodsEndpoint,

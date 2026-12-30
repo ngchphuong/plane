@@ -15,6 +15,8 @@ import type {
   IAnnualLeavePeriod,
   IAnnualLeavePreview,
   IAnnualLeaveRequest,
+  IAnnualLeaveRequestDetail,
+  TAnnualLeaveRequestStatus,
   TAnnualLeaveRequestUnit,
 } from "@plane/types";
 import { APIService } from "@/services/api.service";
@@ -22,14 +24,19 @@ import { APIService } from "@/services/api.service";
 export interface IAnnualLeaveDayPayload {
   date: string;
   unit: TAnnualLeaveRequestUnit;
-  hours?: number;
+  minutes?: number;
+  end_date?: string;
 }
+
+export const pendingCountKey = (slug: string, userId: string) => ["annual-leave-pending", slug, userId] as const;
 
 interface IPeriodInput {
   name: string;
   year: number;
   default_day_hours: number;
   is_default: boolean;
+  working_days?: IAnnualLeavePeriod["working_days"];
+  holidays?: IAnnualLeavePeriod["holidays"];
 }
 
 interface IBalanceChange {
@@ -89,20 +96,42 @@ export class AnnualLeaveService extends APIService {
     return this.send<IAnnualLeaveOverview>("overview/", { params: { year } });
   }
 
-  getRequests(year: number, scope?: "approvals") {
+  getRequests(year: number, scope?: "approvals" | "history") {
     return this.send<IAnnualLeaveRequest[]>("requests/", { params: { year, scope } });
+  }
+
+  getRequest(id: string) {
+    return this.send<IAnnualLeaveRequestDetail>(`requests/${id}/`);
+  }
+
+  getPendingCount() {
+    return this.send<{ count: number }>("pending-count/");
   }
 
   previewRequest(days: IAnnualLeaveDayPayload[]) {
     return this.send<IAnnualLeavePreview>("requests/preview/", { method: "POST", data: { days } });
   }
 
-  createRequest(days: IAnnualLeaveDayPayload[]) {
-    return this.send<IAnnualLeaveRequest>("requests/", { method: "POST", data: { days } });
+  createRequest(days: IAnnualLeaveDayPayload[], reason: string) {
+    return this.send<IAnnualLeaveRequest>("requests/", { method: "POST", data: { days, reason } });
   }
 
-  requestAction(id: string, action: "approve" | "reject" | "cancel", reason = "") {
-    return this.send<IAnnualLeaveRequest>(`requests/${id}/${action}/`, { method: "POST", data: { reason } });
+  updateRequest(id: string, days: IAnnualLeaveDayPayload[], reason: string, updated_at: string) {
+    return this.send<IAnnualLeaveRequest>(`requests/${id}/`, { method: "PATCH", data: { days, reason, updated_at } });
+  }
+
+  requestAction(id: string, action: "approve" | "reject" | "cancel", reason: string, updated_at: string) {
+    return this.send<IAnnualLeaveRequest>(`requests/${id}/${action}/`, {
+      method: "POST",
+      data: { reason, updated_at },
+    });
+  }
+
+  changeStatus(id: string, status: TAnnualLeaveRequestStatus, reason: string, updated_at: string) {
+    return this.send<IAnnualLeaveRequest>(`requests/${id}/status/`, {
+      method: "POST",
+      data: { status, reason, updated_at },
+    });
   }
 
   getLedger(year: number) {

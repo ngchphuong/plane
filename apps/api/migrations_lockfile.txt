@@ -4,6 +4,6 @@
 # A merge conflict here means another PR added a migration to the same app first:
 # merge preview, delete your migration, and run makemigrations again.
 
-db: 0130_annual_leave_period_defaults
+db: 0131_annual_leave_request_events
 
 license: 0007_instanceadmin_is_setup_admin

@@ -18,6 +18,7 @@ from plane.app.serializers.annual_leave import (
     AnnualLeaveLedgerEntrySerializer,
     AnnualLeaveManagerAssignmentSerializer,
     AnnualLeavePeriodSerializer,
+    AnnualLeaveRequestEventSerializer,
     AnnualLeaveRequestSerializer,
 )
 from plane.app.services.annual_leave import AnnualLeaveService
@@ -88,6 +89,11 @@ class AnnualLeaveEndpoint(BaseAPIView):
             .select_related("employee__member", "decided_by")
             .prefetch_related("days")
         )
+
+    def revision(self):
+        if "updated_at" in self.request.data:
+            return serializers.DateTimeField().run_validation(self.request.data["updated_at"])
+        return None
 
 
 class AnnualLeaveOverviewEndpoint(AnnualLeaveEndpoint):
@@ -166,17 +172,34 @@ class AnnualLeavePeriodCloseEndpoint(AnnualLeaveEndpoint):
         return Response(AnnualLeavePeriodSerializer(period).data)
 
 
+SELF_WITHDRAWN = Q(status=AnnualLeaveRequest.Status.CANCELLED, cancelled_by_id=F("employee__member_id"))
+
+
+class AnnualLeavePendingCountEndpoint(AnnualLeaveEndpoint):
+    def get(self, request, slug):
+        pending = (
+            self.requests()
+            .filter(
+                employee__in=AnnualLeaveService.managed_members(self.actor), status=AnnualLeaveRequest.Status.PENDING
+            )
+            .exclude(employee=self.actor)
+        )
+        return Response({"count": pending.count()})
+
+
 class AnnualLeaveRequestEndpoint(AnnualLeaveEndpoint):
     def get(self, request, slug):
         scope = request.query_params.get("scope", "mine")
         requests = self.requests().filter(days__balance__period__year=self.year(), days__deleted_at__isnull=True)
-        if scope == "approvals":
+        if scope in ("approvals", "history"):
             employees = AnnualLeaveService.managed_members(self.actor)
             if not AnnualLeaveService.is_admin(self.actor) and not employees.exists():
                 raise PermissionDenied("Only leave leads and workspace admins can review requests.")
-            requests = requests.filter(employee__in=employees, status=AnnualLeaveRequest.Status.PENDING).exclude(
-                employee=self.actor
-            )
+            requests = requests.filter(employee__in=employees).exclude(employee=self.actor)
+            if scope == "approvals":
+                requests = requests.filter(status=AnnualLeaveRequest.Status.PENDING)
+            else:
+                requests = requests.exclude(status=AnnualLeaveRequest.Status.PENDING).exclude(SELF_WITHDRAWN)
         elif scope == "mine":
             requests = requests.filter(employee=self.actor)
         else:
@@ -186,7 +209,9 @@ class AnnualLeaveRequestEndpoint(AnnualLeaveEndpoint):
         return Response(AnnualLeaveRequestSerializer(requests.distinct(), many=True).data)
 
     def post(self, request, slug):
-        result = AnnualLeaveService.create_request(self.workspace, self.actor, request.user, request.data.get("days"))
+        result = AnnualLeaveService.create_request(
+            self.workspace, self.actor, request.user, request.data.get("days"), request.data.get("reason")
+        )
         return Response(AnnualLeaveRequestSerializer(result).data, status=status.HTTP_201_CREATED)
 
 
@@ -197,22 +222,45 @@ class AnnualLeaveRequestPreviewEndpoint(AnnualLeaveEndpoint):
 
 class AnnualLeaveRequestDetailEndpoint(AnnualLeaveEndpoint):
     def get(self, request, slug, pk):
-        pending = Q(
-            employee__in=AnnualLeaveService.managed_members(self.actor), status=AnnualLeaveRequest.Status.PENDING
+        managed = Q(employee__in=AnnualLeaveService.managed_members(self.actor)) & ~SELF_WITHDRAWN
+        item = get_object_or_404(self.requests().filter(Q(employee=self.actor) | managed), pk=pk)
+        data = AnnualLeaveRequestSerializer(item).data
+        data["timeline"] = AnnualLeaveRequestEventSerializer(item.events.select_related("actor"), many=True).data
+        data["breakdown_by_year"] = AnnualLeaveService.breakdown(
+            item.days.select_related("balance"), refund=item.status == AnnualLeaveRequest.Status.APPROVED
         )
-        item = get_object_or_404(self.requests().filter(Q(employee=self.actor) | pending), pk=pk)
-        return Response(AnnualLeaveRequestSerializer(item).data)
+        return Response(data)
+
+    def patch(self, request, slug, pk):
+        result = AnnualLeaveService.edit_request(
+            pk,
+            request.user,
+            request.data.get("days"),
+            request.data.get("reason"),
+            workspace=self.workspace,
+            updated_at=self.revision(),
+        )
+        return Response(AnnualLeaveRequestSerializer(result).data)
 
 
 class AnnualLeaveRequestActionEndpoint(AnnualLeaveEndpoint):
     def post(self, request, slug, pk, action):
-        reason = serializers.CharField(allow_blank=True, max_length=500).run_validation(request.data.get("reason", ""))
+        reason = request.data.get("reason", "")
+        updated_at = self.revision()
         if action == "approve":
-            result = AnnualLeaveService.approve(pk, request.user, workspace=self.workspace)
+            result = AnnualLeaveService.approve(pk, request.user, workspace=self.workspace, updated_at=updated_at)
         elif action == "reject":
-            result = AnnualLeaveService.reject(pk, request.user, reason, workspace=self.workspace)
+            result = AnnualLeaveService.reject(
+                pk, request.user, reason, workspace=self.workspace, updated_at=updated_at
+            )
         elif action == "cancel":
-            result = AnnualLeaveService.cancel(pk, request.user, reason, workspace=self.workspace)
+            result = AnnualLeaveService.cancel(
+                pk, request.user, reason, workspace=self.workspace, updated_at=updated_at
+            )
+        elif action == "status":
+            result = AnnualLeaveService.change_status(
+                pk, request.user, request.data.get("status"), reason, updated_at, workspace=self.workspace
+            )
         else:
             raise NotFound("Unsupported request action.")
         return Response(AnnualLeaveRequestSerializer(result).data)

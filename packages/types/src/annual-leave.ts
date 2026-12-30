@@ -19,6 +19,8 @@ export interface IAnnualLeavePeriod {
   status: TAnnualLeavePeriodStatus;
   default_day_minutes: number;
   timezone_name: string;
+  working_days: number[];
+  holidays: Array<{ date: string; name: string }>;
 }
 
 export interface IAnnualLeaveRequestDay {
@@ -35,8 +37,34 @@ export interface IAnnualLeaveRequest {
   status: TAnnualLeaveRequestStatus;
   total_minutes: number;
   created_at: string;
+  updated_at: string;
+  reason: string;
   decided_by: IUserLite | null;
+  decided_at: string | null;
+  cancelled_at: string | null;
+  rejection_reason: string;
+  cancellation_reason: string;
   days: IAnnualLeaveRequestDay[];
+}
+
+export interface IAnnualLeaveBreakdown {
+  year: number;
+  minutes: number;
+  remaining_minutes: number;
+  day_minutes_snapshot: number;
+  after_minutes: number;
+}
+
+export interface IAnnualLeaveRequestDetail extends IAnnualLeaveRequest {
+  breakdown_by_year: IAnnualLeaveBreakdown[];
+  timeline: Array<{
+    id: string;
+    actor: IUserLite | null;
+    created_at: string;
+    from_status: TAnnualLeaveRequestStatus | null;
+    to_status: TAnnualLeaveRequestStatus;
+    reason: string;
+  }>;
 }
 
 interface IAnnualLeaveTotals {
@@ -72,7 +100,7 @@ export interface IAnnualLeaveLedgerEntry {
 
 export interface IAnnualLeavePreview {
   total_minutes: number;
-  breakdown_by_year: Array<{ year: number; minutes: number }>;
+  breakdown_by_year: IAnnualLeaveBreakdown[];
   days: Array<{ date: string; year: number; minutes: number; unit: TAnnualLeaveRequestUnit }>;
 }
 

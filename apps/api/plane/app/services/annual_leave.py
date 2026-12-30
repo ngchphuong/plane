@@ -13,6 +13,8 @@ from rest_framework.exceptions import APIException, PermissionDenied, Validation
 from rest_framework.generics import get_object_or_404
 
 from plane.app.serializers.annual_leave import AnnualLeaveDayInputSerializer
+from plane.app.services.annual_leave_calendar import expand_days, request_years
+from plane.app.services.annual_leave_notifications import notify_leave
 from plane.db.models import (
     AnnualLeaveBalance,
     AnnualLeaveLedgerEntry,
@@ -20,6 +22,7 @@ from plane.db.models import (
     AnnualLeavePeriod,
     AnnualLeaveRequest,
     AnnualLeaveRequestDay,
+    AnnualLeaveRequestEvent,
     Workspace,
     WorkspaceMember,
 )
@@ -72,89 +75,53 @@ class AnnualLeaveService:
         except AnnualLeavePeriod.DoesNotExist as exc:
             raise ValidationError(f"Annual leave period {year} is not available.") from exc
 
-    @classmethod
-    def normalize_days(cls, workspace, employee, raw_days, *, submitting=False):
-        serializer = AnnualLeaveDayInputSerializer(data=raw_days, many=True, allow_empty=False)
-        serializer.is_valid(raise_exception=True)
-        days = serializer.validated_data
-        years = {item["date"].year for item in days}
-        if len({item["date"] for item in days}) != len(days):
-            raise ValidationError("Enter each leave date only once.")
-
-        open_periods = AnnualLeavePeriod.objects.filter(
+    @staticmethod
+    def _open_periods(workspace, years, lock):
+        periods = AnnualLeavePeriod.objects.filter(
             workspace=workspace, year__in=years, status=AnnualLeavePeriod.Status.OPEN
         )
+        if lock:
+            # Serialize period closure with changes that introduce or approve pending dates.
+            periods = periods.order_by("id").select_for_update(no_key=True)
+        return {period.year: period for period in periods}
+
+    @classmethod
+    def normalize_days(cls, workspace, employee, raw_days, *, submitting=False):
+        periods = cls._open_periods(workspace, request_years(raw_days), submitting)
+        serializer = AnnualLeaveDayInputSerializer(data=expand_days(raw_days, periods), many=True, allow_empty=False)
+        serializer.is_valid(raise_exception=True)
+        items = serializer.validated_data
+        if len({item["date"] for item in items}) != len(items):
+            raise ValidationError("Enter each leave date only once.")
+
+        granted = AnnualLeaveBalance.objects.filter(
+            employee=employee,
+            period__in=periods.values(),
+            entries__entry_type=AnnualLeaveLedgerEntry.Kind.GRANT,
+            entries__deleted_at__isnull=True,
+        )
         if submitting:
-            # A concurrent close must see the pending request or complete before validation.
-            open_periods = open_periods.order_by("id").select_for_update(no_key=True)
-        periods = {period.year: period for period in open_periods}
-        balances = {
-            balance.period_id: balance
-            for balance in AnnualLeaveBalance.objects.filter(
-                employee=employee,
-                period__in=periods.values(),
-                entries__entry_type=AnnualLeaveLedgerEntry.Kind.GRANT,
-                entries__deleted_at__isnull=True,
-            )
-        }
-        for item in days:
-            day = item["date"]
-            if day.year not in periods:
-                raise ValidationError(f"There is no open leave period for {day.year}.")
-            balance = balances.get(periods[day.year].id)
+            granted = granted.order_by("period_id").select_for_update(of=("self",))
+        balances = {balance.period_id: balance for balance in granted}
+        days = []
+        for item in items:
+            date = item["date"]
+            balance = balances.get(periods[date.year].id)
             if balance is None:
-                raise ValidationError(f"You have not been granted leave for {day.year}.")
-            item["balance"] = balance
+                raise ValidationError(f"You have not been granted leave for {date.year}.")
             basis = balance.day_minutes_snapshot
             if item["unit"] == AnnualLeaveRequestDay.Unit.FULL_DAY:
                 item["minutes"] = basis
             elif item["unit"] == AnnualLeaveRequestDay.Unit.HALF_DAY:
                 item["minutes"] = basis // 2
             elif item["minutes"] > basis:
-                raise ValidationError(f"Hours for {day} exceed one leave day.")
+                raise ValidationError(f"Hours for {date} exceed one leave day.")
+            days.append(
+                AnnualLeaveRequestDay(balance=balance, local_date=date, minutes=item["minutes"], unit=item["unit"])
+            )
+        if submitting and any(row["after_minutes"] < 0 for row in cls.breakdown(days)):
+            raise ValidationError("The employee does not have enough leave balance.")
         return days
-
-    @classmethod
-    def preview(cls, workspace, employee, raw_days) -> dict:
-        days = cls.normalize_days(workspace, employee, raw_days)
-        grouped = defaultdict(int)
-        for day in days:
-            grouped[day["date"].year] += day["minutes"]
-        return {
-            "total_minutes": sum(grouped.values()),
-            "breakdown_by_year": [{"year": year, "minutes": minutes} for year, minutes in sorted(grouped.items())],
-            "days": [
-                {
-                    "date": item["date"].isoformat(),
-                    "year": item["date"].year,
-                    "minutes": item["minutes"],
-                    "unit": item["unit"],
-                }
-                for item in days
-            ],
-        }
-
-    @classmethod
-    @transaction.atomic
-    def create_request(cls, workspace, employee, actor, raw_days):
-        if cls.member(workspace, actor.id).id != employee.id:
-            raise PermissionDenied("You can only submit a leave request for yourself.")
-        days = cls.normalize_days(workspace, employee, raw_days, submitting=True)
-        request = AnnualLeaveRequest.objects.create(employee=employee, created_by_id=actor.id)
-        AnnualLeaveRequestDay.objects.bulk_create(
-            [
-                AnnualLeaveRequestDay(
-                    request=request,
-                    balance=item["balance"],
-                    local_date=item["date"],
-                    minutes=item["minutes"],
-                    unit=item["unit"],
-                    created_by_id=actor.id,
-                )
-                for item in days
-            ]
-        )
-        return request
 
     @staticmethod
     def remaining(balance_id):
@@ -163,49 +130,119 @@ class AnnualLeaveService:
         )["total"]
 
     @classmethod
-    def _locked_request(cls, request_id, actor, workspace, *, cancelling=False):
+    def breakdown(cls, days, *, refund=False):
+        totals = defaultdict(int)
+        balances = {}
+        for day in days:
+            year = day.local_date.year
+            totals[year] += day.minutes
+            balances[year] = day.balance
+        rows = []
+        for year, minutes in sorted(totals.items()):
+            balance = balances[year]
+            remaining = cls.remaining(balance.id)
+            rows.append(
+                {
+                    "year": year,
+                    "minutes": minutes,
+                    "day_minutes_snapshot": balance.day_minutes_snapshot,
+                    "remaining_minutes": remaining,
+                    "after_minutes": remaining + minutes if refund else remaining - minutes,
+                }
+            )
+        return rows
+
+    @classmethod
+    def preview(cls, workspace, employee, raw_days) -> dict:
+        days = cls.normalize_days(workspace, employee, raw_days)
+        return {
+            "total_minutes": sum(day.minutes for day in days),
+            "breakdown_by_year": cls.breakdown(days),
+            "days": [
+                {
+                    "date": day.local_date.isoformat(),
+                    "year": day.local_date.year,
+                    "minutes": day.minutes,
+                    "unit": day.unit,
+                }
+                for day in days
+            ],
+        }
+
+    @staticmethod
+    def _reason(value, *, required=True):
+        if (
+            not isinstance(value, str)
+            or len(value.strip()) > 500
+            or (required and not value.strip())
+            or "\x00" in value
+        ):
+            raise ValidationError({"reason": "Enter a reason of up to 500 characters."})
+        return value.strip()
+
+    @staticmethod
+    def _locked_request(request_id, workspace):
         requests = AnnualLeaveRequest.objects.select_for_update(of=("self",)).select_related("employee__workspace")
         if workspace is not None:
             requests = requests.filter(employee__workspace=workspace)
-        request = get_object_or_404(requests, pk=request_id)
-        manager = cls.member(request.employee.workspace, actor.id)
-        if manager.id == request.employee_id:
-            if not cancelling:
-                raise PermissionDenied("You cannot review your own leave request.")
-        elif not cls.managed_members(manager).filter(pk=request.employee_id).exists():
-            raise PermissionDenied("You do not manage this employee.")
-        if request.status != AnnualLeaveRequest.Status.PENDING and not (
-            cancelling and request.status == AnnualLeaveRequest.Status.APPROVED
-        ):
-            raise AnnualLeaveConflict(f"This request is already {request.status}.")
-        return request
+        return get_object_or_404(requests, pk=request_id)
+
+    @staticmethod
+    def _check_revision(request, updated_at):
+        if updated_at is not None and request.updated_at != updated_at:
+            raise AnnualLeaveConflict("The request has changed. Refresh and try again.")
 
     @classmethod
     @transaction.atomic
-    def approve(cls, request_id, actor, *, workspace=None):
-        request = cls._locked_request(request_id, actor, workspace)
-        days = list(request.days.all())
-        # Lock in the same order across years, including distinct requests by the same employee.
-        balances = {
-            balance.id: balance
-            for balance in AnnualLeaveBalance.objects.select_for_update(of=("self",))
-            .filter(
-                id__in={day.balance_id for day in days},
-                employee=request.employee,
-                period__workspace=request.employee.workspace,
-                period__deleted_at__isnull=True,
-                period__status=AnnualLeavePeriod.Status.OPEN,
-            )
-            .order_by("period_id")
-        }
-        if not days or any(day.balance_id not in balances for day in days):
-            raise ValidationError("Each requested date must belong to an open leave period.")
+    def create_request(cls, workspace, employee, actor, raw_days, reason):
+        if cls.member(workspace, actor.id).id != employee.id:
+            raise PermissionDenied("You can only submit a leave request for yourself.")
+        request = AnnualLeaveRequest(employee=employee, created_by=actor)
+        return cls._submit(request, actor, raw_days, reason)
 
-        # The form collects durations, not time ranges. Cap approved minutes per local date.
+    @classmethod
+    @transaction.atomic
+    def edit_request(cls, request_id, actor, raw_days, reason, *, workspace=None, updated_at=None):
+        request = cls._locked_request(request_id, workspace)
+        if cls.member(request.employee.workspace, actor.id).id != request.employee_id:
+            raise PermissionDenied("Only the employee can edit a request.")
+        cls._check_revision(request, updated_at)
+        if request.status != AnnualLeaveRequest.Status.PENDING:
+            raise AnnualLeaveConflict("Only pending requests can be edited.")
+        return cls._submit(request, actor, raw_days, reason, editing=True)
+
+    @classmethod
+    def _submit(cls, request, actor, raw_days, reason, *, editing=False):
+        request.reason = cls._reason(reason)
+        days = cls.normalize_days(request.employee.workspace, request.employee, raw_days, submitting=True)
+        previous = request.status if editing else None
+        if editing:
+            request.days.all().delete()
+            request.updated_by = actor
+        request.save(disable_auto_set_user=True)
+        for day in days:
+            day.request = request
+            day.created_by = actor
+        AnnualLeaveRequestDay.objects.bulk_create(days)
+        AnnualLeaveRequestEvent.objects.create(
+            request=request, actor=actor, from_status=previous, to_status=request.status, reason=request.reason
+        )
+        notify_leave(request, actor, previous)
+        return request
+
+    @classmethod
+    def _deductions(cls, request):
+        days = list(request.days.all())
+        # Validate saved durations against the current calendar and locked balances.
+        raw = [{"date": day.local_date.isoformat(), "minutes": day.minutes} for day in days]
+        checked = cls.normalize_days(request.employee.workspace, request.employee, raw, submitting=True)
+        if any(day.balance_id != current.balance_id for day, current in zip(days, checked, strict=True)):
+            raise ValidationError("The original balance is no longer available.")
+        # Durations have no start time. Enforce a single day maximum per date.
         approved_days = (
             AnnualLeaveRequestDay.objects.filter(
-                balance_id__in=balances,
-                local_date__in=[day.local_date for day in days],
+                balance_id__in={day.balance_id for day in checked},
+                local_date__in=[day.local_date for day in checked],
                 request__status=AnnualLeaveRequest.Status.APPROVED,
                 request__deleted_at__isnull=True,
             )
@@ -213,70 +250,105 @@ class AnnualLeaveService:
             .annotate(total=Sum("minutes"))
         )
         used = {row["local_date"]: row["total"] for row in approved_days}
-        grouped = defaultdict(int)
-        for day in days:
-            if used.get(day.local_date, 0) + day.minutes > balances[day.balance_id].day_minutes_snapshot:
+        debits = defaultdict(int)
+        for day in checked:
+            if used.get(day.local_date, 0) + day.minutes > day.balance.day_minutes_snapshot:
                 raise ValidationError(f"The leave request overlaps an approved request on {day.local_date}.")
-            grouped[day.balance_id] += day.minutes
-        for balance_id, minutes in grouped.items():
-            if cls.remaining(balance_id) < minutes:
-                raise ValidationError("The employee does not have enough leave balance.")
-        for balance_id, minutes in grouped.items():
+            debits[day.balance_id] -= day.minutes
+        return debits
+
+    @staticmethod
+    def _refunds(request):
+        # Earlier approval cycles may have involved other years. Refund only outstanding debits.
+        totals = request.entries.values("balance_id").annotate(net=Sum("minutes_delta")).filter(net__lt=0)
+        credits = {row["balance_id"]: -row["net"] for row in totals}
+        list(AnnualLeaveBalance.objects.select_for_update().filter(id__in=credits).order_by("period_id"))
+        return credits
+
+    @classmethod
+    @transaction.atomic
+    def _transition(cls, request_id, actor, target, reason, workspace, updated_at, *, override=False):
+        states = AnnualLeaveRequest.Status
+        request = cls._locked_request(request_id, workspace)
+        previous = request.status
+        member = cls.member(request.employee.workspace, actor.id)
+        own = member.id == request.employee_id
+        if own:
+            if override or target != states.CANCELLED:
+                raise PermissionDenied("You cannot review your own leave request.")
+        elif not cls.managed_members(member).filter(pk=request.employee_id).exists():
+            raise PermissionDenied("You do not manage this employee.")
+        elif (override or target == states.CANCELLED) and not cls.is_admin(member):
+            raise PermissionDenied("Only admins may change a decision or cancel another employee's request.")
+        if target not in states.values:
+            raise ValidationError("Unknown request status.")
+        if override and updated_at is None:
+            raise ValidationError({"updated_at": "A request version is required."})
+        cls._check_revision(request, updated_at)
+        if previous == states.CANCELLED or previous == target:
+            raise AnnualLeaveConflict(f"This request is already {previous}.")
+        if (
+            not override
+            and previous != states.PENDING
+            and not (previous == states.APPROVED and target == states.CANCELLED and not own)
+        ):
+            raise AnnualLeaveConflict("Only pending requests can be reviewed or withdrawn.")
+        reason = cls._reason(
+            reason, required=override or target == states.REJECTED or (target == states.CANCELLED and not own)
+        )
+        if target == states.PENDING:
+            years = {day.local_date.year for day in request.days.all()}
+            if len(cls._open_periods(request.employee.workspace, years, True)) != len(years):
+                raise ValidationError("Reopening requires open leave periods.")
+
+        changes = {}
+        if target == states.APPROVED:
+            changes = cls._deductions(request)
+        elif previous == states.APPROVED:
+            changes = cls._refunds(request)
+        request.status = target
+        if target == states.CANCELLED:
+            request.cancelled_at = timezone.now()
+            request.cancelled_by = actor
+            request.cancellation_reason = reason
+        else:
+            request.decided_at = None if target == states.PENDING else timezone.now()
+            request.decided_by = None if target == states.PENDING else actor
+            request.rejection_reason = reason if target == states.REJECTED else ""
+        request.updated_by = actor
+        request.save(disable_auto_set_user=True)
+        event = AnnualLeaveRequestEvent.objects.create(
+            request=request, actor=actor, from_status=previous, to_status=target, reason=reason
+        )
+        kind = AnnualLeaveLedgerEntry.Kind
+        for balance_id, minutes in changes.items():
             AnnualLeaveLedgerEntry.objects.create(
                 balance_id=balance_id,
                 request=request,
-                entry_type=AnnualLeaveLedgerEntry.Kind.DEDUCTION,
-                minutes_delta=-minutes,
+                event=event,
+                entry_type=kind.DEDUCTION if minutes < 0 else kind.REFUND,
+                minutes_delta=minutes,
                 actor=actor,
+                reason=reason,
             )
-        request.status = AnnualLeaveRequest.Status.APPROVED
-        request.decided_at = timezone.now()
-        request.decided_by = actor
-        request.save(update_fields=["status", "decided_at", "decided_by", "updated_at", "updated_by"])
+        notify_leave(request, actor, previous)
         return request
 
     @classmethod
-    @transaction.atomic
-    def reject(cls, request_id, actor, reason="", *, workspace=None):
-        request = cls._locked_request(request_id, actor, workspace)
-        request.status = AnnualLeaveRequest.Status.REJECTED
-        request.rejection_reason = reason
-        request.decided_at = timezone.now()
-        request.decided_by = actor
-        request.save(
-            update_fields=["status", "rejection_reason", "decided_at", "decided_by", "updated_at", "updated_by"]
-        )
-        return request
+    def approve(cls, request_id, actor, *, workspace=None, updated_at=None):
+        return cls._transition(request_id, actor, AnnualLeaveRequest.Status.APPROVED, "", workspace, updated_at)
 
     @classmethod
-    @transaction.atomic
-    def cancel(cls, request_id, actor, reason="", *, workspace=None):
-        request = cls._locked_request(request_id, actor, workspace, cancelling=True)
-        if request.status == AnnualLeaveRequest.Status.APPROVED:
-            deductions = list(request.entries.filter(entry_type=AnnualLeaveLedgerEntry.Kind.DEDUCTION))
-            # Refund the actual debit for each year even if conversion defaults have since changed.
-            list(
-                AnnualLeaveBalance.objects.select_for_update()
-                .filter(id__in=[entry.balance_id for entry in deductions])
-                .order_by("period_id")
-            )
-            for entry in deductions:
-                AnnualLeaveLedgerEntry.objects.create(
-                    balance_id=entry.balance_id,
-                    request=request,
-                    entry_type=AnnualLeaveLedgerEntry.Kind.REFUND,
-                    minutes_delta=-entry.minutes_delta,
-                    actor=actor,
-                    reason=reason,
-                )
-        request.status = AnnualLeaveRequest.Status.CANCELLED
-        request.cancelled_at = timezone.now()
-        request.cancelled_by = actor
-        request.cancellation_reason = reason
-        request.save(
-            update_fields=["status", "cancelled_at", "cancelled_by", "cancellation_reason", "updated_at", "updated_by"]
-        )
-        return request
+    def reject(cls, request_id, actor, reason="", *, workspace=None, updated_at=None):
+        return cls._transition(request_id, actor, AnnualLeaveRequest.Status.REJECTED, reason, workspace, updated_at)
+
+    @classmethod
+    def cancel(cls, request_id, actor, reason="", *, workspace=None, updated_at=None):
+        return cls._transition(request_id, actor, AnnualLeaveRequest.Status.CANCELLED, reason, workspace, updated_at)
+
+    @classmethod
+    def change_status(cls, request_id, actor, status, reason, updated_at, *, workspace=None):
+        return cls._transition(request_id, actor, status, reason, workspace, updated_at, override=True)
 
     @classmethod
     @transaction.atomic

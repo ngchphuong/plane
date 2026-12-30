@@ -8,6 +8,7 @@ import type { ReactNode } from "react";
 import { observer } from "mobx-react";
 import Link from "next/link";
 import { useParams, usePathname } from "next/navigation";
+import useSWR from "swr";
 // plane imports
 import type { IWorkspaceSidebarNavigationItem } from "@plane/constants";
 import { EUserPermissionsLevel } from "@plane/constants";
@@ -20,6 +21,7 @@ import { ListItemLink } from "@makeplane/propel/elements/list";
 import { useAppTheme } from "@/hooks/store/use-app-theme";
 import { useUser, useUserPermissions } from "@/hooks/store/user";
 import { useWorkspaceNavigationPreferences } from "@/hooks/use-navigation-preferences";
+import { AnnualLeaveService, pendingCountKey } from "@/services/annual-leave.service";
 // plane web imports
 import { getSidebarNavigationItemIcon } from "@/components/workspace/sidebar/helper";
 
@@ -28,6 +30,21 @@ type Props = {
   additionalRender?: (itemKey: string, workspaceSlug: string) => ReactNode;
   additionalStaticItems?: string[];
 };
+
+function PendingLeaveCount({ slug, userId }: { slug: string; userId: string }) {
+  const { t } = useTranslation();
+  const { data } = useSWR(pendingCountKey(slug, userId), () => new AnnualLeaveService(slug).getPendingCount(), {
+    refreshInterval: 30000,
+    shouldRetryOnError: false,
+  });
+  if (!data?.count) return null;
+  return (
+    <span className="ml-auto inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-accent-primary px-1 text-body-xs-semibold text-on-color">
+      <span className="sr-only">{t("annual_leave.pending_approvals")} </span>
+      {data.count}
+    </span>
+  );
+}
 
 export const SidebarItemBase = observer(function SidebarItemBase({
   item,
@@ -78,6 +95,7 @@ export const SidebarItemBase = observer(function SidebarItemBase({
       >
         {icon}
         <ListItemLabel>{t(item.labelTranslationKey)}</ListItemLabel>
+        {item.key === "annual-leave" && data?.id && <PendingLeaveCount slug={slug} userId={data.id} />}
         {additionalRender?.(item.key, slug)}
       </ListItemLink>
     </ListItem>

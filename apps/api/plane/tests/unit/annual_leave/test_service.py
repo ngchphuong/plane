@@ -61,22 +61,41 @@ def test_period_backfill_preserves_grants_and_uses_workspace_year(workspace, cre
     assert remaining(balance) == 5760
 
 
+def test_event_backfill_preserves_legacy_deductions_and_allows_refund(workspace, create_user):
+    migration = import_module("plane.db.migrations.0131_annual_leave_request_events")
+    employee, member = make_employee(workspace, "legacy@plane.so")
+    period = make_period(workspace, 2027, create_user)
+    balance = AnnualLeaveService.grant(workspace, member, create_user, period, 960)
+    request = AnnualLeaveRequest.objects.create(employee=member, status="approved", decided_by=create_user)
+    request.days.create(balance=balance, local_date="2027-01-05", unit="full_day", minutes=480)
+    request.entries.create(balance=balance, entry_type="deduction", actor=create_user, minutes_delta=-480)
+    migration.populate_events(apps, connection.schema_editor())
+    assert remaining(balance) == 480
+    assert request.events.get(to_status="pending").actor == employee
+    decision = request.events.get(to_status="approved")
+    assert decision.actor == create_user
+    assert decision.entries.get().minutes_delta == -480
+    AnnualLeaveService.cancel(request.id, create_user, "Rescheduled")
+    assert request.events.get(to_status="cancelled").entries.get().minutes_delta == 480
+    assert remaining(balance) == 960
+
+
 def test_annual_leave_grant_approve_and_refund(workspace, create_user):
     employee, member = make_employee(workspace, "annual-leave-employee@plane.so")
     period = make_period(workspace, 2027, create_user)
     balance = AnnualLeaveService.grant(workspace, member, create_user, period, 5760, "Annual allowance")
     request = AnnualLeaveService.create_request(
-        workspace, member, employee, [{"date": "2027-01-05", "unit": "hours", "minutes": 480}]
+        workspace, member, employee, [{"date": "2027-01-05", "unit": "hours", "minutes": 480}], reason="Trip"
     )
     assert remaining(balance) == 12 * 480
     AnnualLeaveService.approve(request.id, create_user)
     assert remaining(balance) == 11 * 480
     second = AnnualLeaveService.create_request(
-        workspace, member, employee, [{"date": "2027-01-06", "unit": "hours", "minutes": 120}]
+        workspace, member, employee, [{"date": "2027-01-06", "unit": "hours", "minutes": 120}], reason="Trip"
     )
     AnnualLeaveService.approve(second.id, create_user)
     assert remaining(balance) == 10.75 * 480
-    AnnualLeaveService.cancel(second.id, employee, "Plans changed")
+    AnnualLeaveService.cancel(second.id, create_user, "Plans changed")
     assert remaining(balance) == 11 * 480
     assert AnnualLeaveRequest.objects.get(pk=second.id).status == AnnualLeaveRequest.Status.CANCELLED
 
@@ -92,10 +111,11 @@ def test_annual_leave_request_is_split_by_calendar_year(workspace, create_user):
         member,
         employee,
         [{"date": "2026-12-31", "unit": "full_day"}, {"date": "2027-01-01", "unit": "full_day"}],
+        reason="Trip",
     )
     AnnualLeaveService.approve(request.id, create_user)
     assert remaining(current) == remaining(next_year) == 0
-    AnnualLeaveService.cancel(request.id, employee)
+    AnnualLeaveService.cancel(request.id, create_user, "Plans changed")
     assert remaining(current) == remaining(next_year) == 480
 
 
@@ -111,11 +131,12 @@ def test_annual_leave_cancel_refunds_multi_day_request_once(workspace, create_us
             {"date": "2027-01-05", "unit": "hours", "minutes": 480},
             {"date": "2027-01-06", "unit": "hours", "minutes": 480},
         ],
+        reason="Trip",
     )
     AnnualLeaveService.approve(request.id, create_user)
-    AnnualLeaveService.cancel(request.id, employee, "Plans changed")
+    AnnualLeaveService.cancel(request.id, create_user, "Plans changed")
     with pytest.raises(AnnualLeaveConflict):
-        AnnualLeaveService.cancel(request.id, employee)
+        AnnualLeaveService.cancel(request.id, create_user, "Plans changed")
     assert remaining(balance) == 960
     assert request.entries.filter(entry_type=AnnualLeaveLedgerEntry.Kind.REFUND).count() == 1
 
@@ -125,7 +146,7 @@ def test_annual_leave_approve_retry_does_not_double_deduct(workspace, create_use
     period = make_period(workspace, 2027, create_user)
     AnnualLeaveService.grant(workspace, member, create_user, period, 480, "Annual allowance")
     request = AnnualLeaveService.create_request(
-        workspace, member, employee, [{"date": "2027-01-05", "unit": "full_day"}]
+        workspace, member, employee, [{"date": "2027-01-05", "unit": "full_day"}], reason="Trip"
     )
     AnnualLeaveService.approve(request.id, create_user)
     with pytest.raises(AnnualLeaveConflict):
@@ -139,7 +160,7 @@ def test_approval_checks_total_approved_minutes_per_date(workspace, create_user)
     balance = AnnualLeaveService.grant(workspace, member, create_user, period, 960)
     requests = [
         AnnualLeaveService.create_request(
-            workspace, member, employee, [{"date": "2027-02-01", "unit": "hours", "minutes": minutes}]
+            workspace, member, employee, [{"date": "2027-02-01", "unit": "hours", "minutes": minutes}], reason="Trip"
         )
         for minutes in (120, 360, 30)
     ]
@@ -153,14 +174,17 @@ def test_approval_checks_total_approved_minutes_per_date(workspace, create_user)
 
 def test_insufficient_funds_in_one_year_prevents_all_deductions(workspace, create_user):
     employee, member = make_employee(workspace, "cross-year@plane.so")
-    for year, minutes in [(2026, 480), (2027, 240)]:
+    for year, minutes in [(2026, 480), (2027, 480)]:
         AnnualLeaveService.grant(workspace, member, create_user, make_period(workspace, year, create_user), minutes)
     request = AnnualLeaveService.create_request(
         workspace,
         member,
         employee,
         [{"date": "2026-12-31", "unit": "full_day"}, {"date": "2027-01-01", "unit": "full_day"}],
+        reason="Trip",
     )
+    period = AnnualLeavePeriod.objects.get(workspace=workspace, year=2027)
+    AnnualLeaveService.grant(workspace, member, create_user, period, -240, "Correction", adjustment=True)
     with pytest.raises(ValidationError):
         AnnualLeaveService.approve(request.id, create_user)
     request.refresh_from_db()
@@ -178,13 +202,13 @@ def test_concurrent_admin_and_lead_approval_posts_exactly_once(workspace, create
     grant = 960 if same_request else 480
     balance = AnnualLeaveService.grant(workspace, member, create_user, period, grant)
     request = AnnualLeaveService.create_request(
-        workspace, member, employee, [{"date": "2027-02-01", "unit": "full_day"}]
+        workspace, member, employee, [{"date": "2027-02-01", "unit": "full_day"}], reason="Trip"
     )
     second = (
         request
         if same_request
         else AnnualLeaveService.create_request(
-            workspace, member, employee, [{"date": "2027-02-02", "unit": "full_day"}]
+            workspace, member, employee, [{"date": "2027-02-02", "unit": "full_day"}], reason="Trip"
         )
     )
     ready = Barrier(2, timeout=10)
@@ -210,3 +234,32 @@ def test_concurrent_admin_and_lead_approval_posts_exactly_once(workspace, create
     assert deduction.request == approved
     assert deduction.actor_id == approved.decided_by_id
     assert remaining(balance) == grant - 480
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_status_changes_refund_only_once(workspace, create_user):
+    employee, member = make_employee(workspace, "refund@plane.so")
+    period = make_period(workspace, 2027, create_user)
+    balance = AnnualLeaveService.grant(workspace, member, create_user, period, 480)
+    request = AnnualLeaveService.create_request(
+        workspace, member, employee, [{"date": "2027-01-05", "unit": "full_day"}], reason="Trip"
+    )
+    approved = AnnualLeaveService.approve(request.id, create_user)
+    ready = Barrier(2, timeout=10)
+
+    def correct(target):
+        try:
+            connections["default"].ensure_connection()
+            ready.wait()
+            AnnualLeaveService.change_status(request.id, create_user, target, "Correction", approved.updated_at)
+            return True
+        except AnnualLeaveConflict:
+            return False
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sum(pool.map(correct, ["pending", "rejected"])) == 1
+    assert remaining(balance) == 480
+    assert request.entries.filter(entry_type=AnnualLeaveLedgerEntry.Kind.REFUND).count() == 1
+    assert request.events.count() == 3
