@@ -3,7 +3,7 @@
 # See the LICENSE file for details.
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from importlib import import_module
 from threading import Barrier
 from uuid import uuid4
@@ -15,6 +15,8 @@ from django.db.models import Sum
 from rest_framework.exceptions import ValidationError
 
 from plane.app.services.annual_leave import AnnualLeaveConflict, AnnualLeaveService
+from plane.app.services.annual_leave_calendar import calculate_range, validate_working_hours
+from plane.app.serializers.annual_leave import AnnualLeavePeriodSerializer
 from plane.db.models import (
     AnnualLeaveLedgerEntry,
     AnnualLeaveManagerAssignment,
@@ -42,6 +44,48 @@ def make_period(workspace, year, admin):
 
 def remaining(balance):
     return balance.entries.aggregate(total=Sum("minutes_delta"))["total"]
+
+
+def test_working_hours_defaults_and_validation_order():
+    serializer = AnnualLeavePeriodSerializer(data={"year": 2027, "name": "2027", "default_day_hours": 8})
+    assert serializer.is_valid(), serializer.errors
+    assert serializer.validated_data["default_day_minutes"] == 480
+    assert {key: serializer.validated_data[key] for key in ("work_start", "lunch_start", "lunch_end", "work_end")} == {
+        "work_start": "08:00",
+        "lunch_start": "12:00",
+        "lunch_end": "13:00",
+        "work_end": "17:00",
+    }
+    for fields in (
+        {"work_start": "12:00", "lunch_start": "08:00", "lunch_end": "13:00", "work_end": "17:00"},
+        {"work_start": "08:00", "lunch_start": "12:00", "lunch_end": "12:00", "work_end": "17:00"},
+        {"work_start": "08:00", "lunch_start": "12:00", "lunch_end": "13:00", "work_end": "07:00"},
+    ):
+        with pytest.raises(ValidationError):
+            validate_working_hours(fields)
+
+
+def test_time_range_calculation_uses_lunch_and_working_days(workspace, create_user):
+    period = make_period(workspace, 2027, create_user)
+    periods = {2027: period}
+    cases = (
+        ("08:00", date(2027, 1, 5), "09:15", 75),
+        ("11:30", date(2027, 1, 5), "13:30", 60),
+        ("08:00", date(2027, 1, 5), "17:00", 480),
+        ("16:00", date(2027, 1, 5), "09:00", 120),
+    )
+    for from_time, to_date, end_time, expected in cases:
+        from_date = date(2027, 1, 4) if from_time == "16:00" else date(2027, 1, 5)
+        result = calculate_range(from_date, from_time, to_date, end_time, periods)
+        assert result["total_minutes"] == expected
+    friday_monday = calculate_range(date(2027, 1, 8), "08:00", date(2027, 1, 11), "17:00", periods)
+    assert friday_monday["total_minutes"] == 960
+    period.holidays = [{"date": "2027-01-11", "name": "Office closed"}]
+    period.save(update_fields=["holidays"])
+    holiday = calculate_range(date(2027, 1, 8), "08:00", date(2027, 1, 11), "17:00", {2027: period})
+    assert holiday["total_minutes"] == 480
+    with pytest.raises(ValidationError):
+        calculate_range(date(2027, 1, 5), "12:00", date(2027, 1, 5), "13:00", periods)
 
 
 def test_period_backfill_preserves_grants_and_uses_workspace_year(workspace, create_user, mocker):

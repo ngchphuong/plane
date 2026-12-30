@@ -214,7 +214,14 @@ export function RequestDetail({ api, requestId, periods, scope, userId, admin, c
                 </ol>
               </section>
               {action && (
-                <Decision api={api} request={request} action={action} dismiss={() => setAction(null)} finish={finish} />
+                <Decision
+                  api={api}
+                  request={request}
+                  action={action}
+                  admin={admin}
+                  dismiss={() => setAction(null)}
+                  finish={finish}
+                />
               )}
             </div>
           )}
@@ -228,12 +235,14 @@ function Decision({
   api,
   request,
   action,
+  admin,
   dismiss,
   finish,
 }: {
   api: AnnualLeaveService;
   request: IAnnualLeaveRequestDetail;
   action: Action;
+  admin: boolean;
   dismiss: () => void;
   finish: () => Promise<void>;
 }) {
@@ -243,7 +252,7 @@ function Decision({
   const [target, setTarget] = useState<TAnnualLeaveRequestStatus | null>(
     action === "change" ? null : ({ approve: "approved", reject: "rejected", cancel: "cancelled" } as const)[action]
   );
-  const needsReason = action === "change" || action === "reject";
+  const needsReason = action === "change" || (action === "reject" && !admin);
   const insufficient = target === "approved" && request.breakdown_by_year.some((item) => item.after_minutes < 0);
   const valid = target && !insufficient && (!needsReason || !!reason.trim());
   return (

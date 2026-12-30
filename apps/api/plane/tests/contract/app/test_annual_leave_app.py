@@ -7,7 +7,7 @@ from uuid import uuid4
 import pytest
 from rest_framework.test import APIClient
 
-from plane.db.models import AnnualLeavePeriod, Notification, WorkspaceMember
+from plane.db.models import AnnualLeavePeriod, AnnualLeaveRequest, AnnualLeaveRequestDay, Notification, WorkspaceMember
 from plane.tests.factories import WorkspaceFactory, WorkspaceMemberFactory
 
 pytestmark = [pytest.mark.contract, pytest.mark.django_db]
@@ -45,6 +45,12 @@ def employee(workspace):
 def test_period_default_and_rename_are_workspace_scoped(session_client, base, period, workspace):
     assert period["is_default"] is True
     assert period["default_day_minutes"] == 480
+    assert {key: period[key] for key in ("work_start", "lunch_start", "lunch_end", "work_end")} == {
+        "work_start": "08:00",
+        "lunch_start": "12:00",
+        "lunch_end": "13:00",
+        "work_end": "17:00",
+    }
     other = AnnualLeavePeriod.objects.create(
         workspace=WorkspaceFactory(owner=workspace.owner),
         name="Other",
@@ -71,11 +77,224 @@ def test_period_default_and_rename_are_workspace_scoped(session_client, base, pe
     assert other.is_default
 
 
+def test_period_working_hours_validation_and_day_minutes(session_client, base, period):
+    detail = f"{base}/periods/{period['id']}/"
+    custom = {"work_start": "09:00", "lunch_start": "12:30", "lunch_end": "13:30", "work_end": "18:00"}
+    response = session_client.patch(detail, custom, format="json")
+    assert response.status_code == 200, response.content
+    assert {key: response.json()[key] for key in custom} == custom
+    assert response.json()["default_day_minutes"] == 480
+    invalid = (
+        {"work_start": "12:00", "lunch_start": "08:00", "lunch_end": "13:00", "work_end": "17:00"},
+        {"work_start": "08:00", "lunch_start": "12:00", "lunch_end": "12:00", "work_end": "17:00"},
+        {"work_start": "08:00", "lunch_start": "12:00", "lunch_end": "13:00", "work_end": "07:00"},
+        {"work_start": "8:00", "lunch_start": "12:00", "lunch_end": "13:00", "work_end": "17:00"},
+    )
+    for edit in invalid:
+        assert session_client.patch(detail, edit, format="json").status_code == 400
+    assert AnnualLeavePeriod.objects.get(pk=period["id"]).default_day_minutes == 480
+
+
 def test_invalid_period_edits_preserve_the_default(session_client, base, period):
     detail = f"{base}/periods/{period['id']}/"
     for edit in ({"year": 2028}, {"name": "  "}, {"is_default": False}, {"default_day_hours": 7.75}):
         assert session_client.patch(detail, edit, format="json").status_code == 400
     assert session_client.get(f"{base}/periods/").json() == [period]
+
+
+def test_time_preview_and_request_snapshot_are_immutable(session_client, base, period, employee):
+    post(session_client, f"{base}/balances/grant/", employee_id=str(employee.id), year=2027, days=12)
+    client = client_for(employee)
+    preview_url = f"{base}/requests/preview/"
+
+    def preview(from_date, from_time, to_date, to_time):
+        response = client.post(
+            preview_url,
+            {
+                "from_date": from_date,
+                "from_time": from_time,
+                "to_date": to_date,
+                "to_time": to_time,
+                "reason": "Trip",
+            },
+            format="json",
+        )
+        assert response.status_code == 200, response.content
+        return response.json()
+
+    assert preview("2027-01-05", "08:00", "2027-01-05", "09:15")["total_minutes"] == 75
+    assert preview("2027-01-05", "11:30", "2027-01-05", "13:30")["total_minutes"] == 60
+    assert preview("2027-01-05", "08:00", "2027-01-05", "17:00")["total_minutes"] == 480
+    assert preview("2027-01-04", "16:00", "2027-01-05", "09:00")["total_minutes"] == 120
+    assert preview("2027-01-08", "08:00", "2027-01-11", "17:00")["total_minutes"] == 960
+    assert (
+        client.post(
+            preview_url,
+            {
+                "from_date": "2027-01-05",
+                "from_time": "12:00",
+                "to_date": "2027-01-05",
+                "to_time": "13:00",
+                "reason": "Lunch only",
+            },
+            format="json",
+        ).status_code
+        == 400
+    )
+
+    payload = {
+        "from_date": "2027-01-05",
+        "from_time": "08:00",
+        "to_date": "2027-01-05",
+        "to_time": "09:15",
+        "reason": "Trip",
+    }
+    created = post(client, f"{base}/requests/", **payload)
+    request = AnnualLeaveRequest.objects.get(pk=created["id"])
+    assert (request.from_date.isoformat(), request.from_time, request.to_date.isoformat(), request.to_time) == (
+        "2027-01-05",
+        "08:00",
+        "2027-01-05",
+        "09:15",
+    )
+    assert request.working_hours_snapshot == {
+        "2027": {
+            "work_start": "08:00",
+            "lunch_start": "12:00",
+            "lunch_end": "13:00",
+            "work_end": "17:00",
+        }
+    }
+    [day] = list(request.days.all())
+    assert day.minutes == 75
+    assert day.segments == [{"start_minute": 480, "end_minute": 555, "minutes": 75}]
+
+    detail = f"{base}/requests/{created['id']}/"
+    edited = payload | {
+        "from_time": "08:00",
+        "to_time": "10:00",
+        "reason": "Rescheduled",
+        "updated_at": created["updated_at"],
+    }
+    response = client.patch(detail, edited, format="json")
+    assert response.status_code == 200, response.content
+    request.refresh_from_db()
+    assert request.to_time == "10:00"
+    assert request.reason == "Rescheduled"
+    [active] = list(request.days.all())
+    assert active.minutes == 120
+    assert active.segments == [{"start_minute": 480, "end_minute": 600, "minutes": 120}]
+    assert AnnualLeaveRequestDay.all_objects.filter(request=request, deleted_at__isnull=False).exists()
+    assert client.patch(detail, edited, format="json").status_code == 409
+    changed = session_client.patch(
+        f"{base}/periods/{period['id']}/",
+        {"work_start": "09:00"},
+        format="json",
+    )
+    assert changed.status_code == 200, changed.content
+    request.refresh_from_db()
+    active.refresh_from_db()
+    assert request.working_hours_snapshot["2027"]["work_start"] == "08:00"
+    assert active.minutes == 120
+    assert active.segments == [{"start_minute": 480, "end_minute": 600, "minutes": 120}]
+
+
+def test_time_range_skips_weekends_and_holidays(session_client, base, period, employee):
+    post(session_client, f"{base}/balances/grant/", employee_id=str(employee.id), year=2027, days=4)
+    changed = session_client.patch(
+        f"{base}/periods/{period['id']}/",
+        {"holidays": [{"date": "2027-01-12", "name": "Office closed"}]},
+        format="json",
+    )
+    assert changed.status_code == 200, changed.content
+    client = client_for(employee)
+    payload = {
+        "from_date": "2027-01-08",
+        "from_time": "08:00",
+        "to_date": "2027-01-12",
+        "to_time": "17:00",
+        "reason": "Trip",
+    }
+    preview = post(client, f"{base}/requests/preview/", **payload)
+    assert preview["total_minutes"] == 960
+    assert [day.get("local_date", day.get("date")) for day in preview["days"]] == ["2027-01-08"]
+    request = post(client, f"{base}/requests/", **payload)
+    [day] = request["days"]
+    assert day["local_date"] == "2027-01-08"
+    assert request["total_minutes"] == 480
+
+
+def test_time_overlap_is_half_open_and_admin_actions_need_no_reason(session_client, base, period, employee):
+    post(session_client, f"{base}/balances/grant/", employee_id=str(employee.id), year=2027, days=4)
+    client = client_for(employee)
+
+    def submit(from_time, to_time, day="2027-01-14"):
+        return post(
+            client,
+            f"{base}/requests/",
+            from_date=day,
+            from_time=from_time,
+            to_date=day,
+            to_time=to_time,
+            reason="Trip",
+        )
+
+    first = submit("08:00", "09:00")
+    adjacent = submit("09:00", "10:00")
+    overlap = submit("08:59", "09:01")
+    first_approved = post(session_client, f"{base}/requests/{first['id']}/approve/", updated_at=first["updated_at"])
+    adjacent_approved = post(
+        session_client, f"{base}/requests/{adjacent['id']}/approve/", updated_at=adjacent["updated_at"]
+    )
+    assert first_approved["status"] == adjacent_approved["status"] == "approved"
+    response = session_client.post(
+        f"{base}/requests/{overlap['id']}/approve/",
+        {"updated_at": overlap["updated_at"]},
+        format="json",
+    )
+    assert response.status_code == 400, response.content
+
+    cancel = session_client.post(
+        f"{base}/requests/{first['id']}/cancel/", {"updated_at": first_approved["updated_at"]}, format="json"
+    )
+    assert cancel.status_code == 200, cancel.content
+    assert cancel.json()["status"] == "cancelled"
+    rejected = submit("10:00", "11:00", day="2027-01-15")
+    response = session_client.post(
+        f"{base}/requests/{rejected['id']}/reject/", {"updated_at": rejected["updated_at"]}, format="json"
+    )
+    assert response.status_code == 200, response.content
+
+
+def test_lead_rejection_requires_reason(session_client, base, period, employee):
+    manager = WorkspaceMemberFactory(workspace=employee.workspace, role=15)
+    post(
+        session_client,
+        f"{base}/manager-assignments/",
+        manager_id=str(manager.id),
+        employee_id=str(employee.id),
+    )
+    post(session_client, f"{base}/balances/grant/", employee_id=str(employee.id), year=2027, days=2)
+    client = client_for(employee)
+    request = post(
+        client,
+        f"{base}/requests/",
+        from_date="2027-01-18",
+        from_time="08:00",
+        to_date="2027-01-18",
+        to_time="09:00",
+        reason="Trip",
+    )
+    lead = client_for(manager)
+    detail = f"{base}/requests/{request['id']}/reject/"
+    assert lead.post(detail, {"updated_at": request["updated_at"]}, format="json").status_code == 400
+    response = lead.post(
+        detail,
+        {"updated_at": request["updated_at"], "reason": "Coverage"},
+        format="json",
+    )
+    assert response.status_code == 200, response.content
+    assert response.json()["status"] == "rejected"
 
 
 def test_grant_snapshot_drives_adjustment_preview_and_pending_totals(session_client, base, period, employee, workspace):

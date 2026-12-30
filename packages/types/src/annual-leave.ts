@@ -21,6 +21,10 @@ export interface IAnnualLeavePeriod {
   timezone_name: string;
   working_days: number[];
   holidays: Array<{ date: string; name: string }>;
+  work_start: string;
+  lunch_start: string;
+  lunch_end: string;
+  work_end: string;
 }
 
 export interface IAnnualLeaveRequestDay {
@@ -29,6 +33,7 @@ export interface IAnnualLeaveRequestDay {
   local_date: string;
   minutes: number;
   unit: TAnnualLeaveRequestUnit;
+  segments?: Array<[number, number]>;
 }
 
 export interface IAnnualLeaveRequest {
@@ -101,7 +106,17 @@ export interface IAnnualLeaveLedgerEntry {
 export interface IAnnualLeavePreview {
   total_minutes: number;
   breakdown_by_year: IAnnualLeaveBreakdown[];
-  days: Array<{ date: string; year: number; minutes: number; unit: TAnnualLeaveRequestUnit }>;
+  from_date?: string;
+  from_time?: string;
+  to_date?: string;
+  to_time?: string;
+  days: Array<{
+    date: string;
+    year: number;
+    minutes: number;
+    unit: TAnnualLeaveRequestUnit;
+    segments?: Array<[number, number]>;
+  }>;
 }
 
 export interface IAnnualLeaveManagerAssignment {

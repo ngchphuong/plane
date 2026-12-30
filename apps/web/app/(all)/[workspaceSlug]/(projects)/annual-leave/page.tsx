@@ -216,6 +216,9 @@ function LeaveDetails({ api, admin, period, periods, scope, userId, workspaceSlu
             <LoadingState error={error} retry={mutate} />
           ) : (
             <Requests
+              api={api}
+              refresh={refresh}
+              admin={admin}
               view="history"
               requests={data.history.filter((item) => item.employee.id === userId)}
               open={open}
@@ -228,14 +231,21 @@ function LeaveDetails({ api, admin, period, periods, scope, userId, workspaceSlu
               {approvals.error || !pending ? (
                 <LoadingState error={approvals.error} retry={approvals.mutate} />
               ) : (
-                <Requests view="approvals" requests={pending} open={open} />
+                <Requests api={api} refresh={refresh} admin={admin} view="approvals" requests={pending} open={open} />
               )}
             </TabsPanel>
             <TabsPanel value="reviewed">
               {reviewed.error || !reviewed.data ? (
                 <LoadingState error={reviewed.error} retry={reviewed.mutate} />
               ) : (
-                <Requests view="reviewed" requests={reviewed.data} open={open} />
+                <Requests
+                  api={api}
+                  refresh={refresh}
+                  admin={admin}
+                  view="reviewed"
+                  requests={reviewed.data}
+                  open={open}
+                />
               )}
             </TabsPanel>
             <TabsPanel value="management">

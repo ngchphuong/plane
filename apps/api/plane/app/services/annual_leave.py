@@ -230,7 +230,10 @@ class AnnualLeaveService:
             incoming = current.get((existing.balance_id, existing.local_date))
             if incoming is None:
                 continue
-            # Legacy requests have no time range. Treat their whole date as occupied.
+            # Legacy requests can share a date under the old daily-cap rule.
+            if not incoming.segments and not existing.segments:
+                continue
+            # A ranged request cannot safely overlap a legacy request with unknown times.
             if not incoming.segments or not existing.segments:
                 raise ValidationError(f"The leave request overlaps an approved request on {existing.local_date}.")
             incoming_intervals = [
@@ -430,6 +433,27 @@ class AnnualLeaveService:
             raise ValidationError("Each requested date must belong to an open leave period.")
         cls._check_overlaps(days, exclude_request_id=request.id)
         debits = defaultdict(int)
+        legacy_dates = [day.local_date for day in days if not day.segments]
+        if legacy_dates:
+            approved = (
+                AnnualLeaveRequestDay.objects.filter(
+                    balance_id__in=balances,
+                    local_date__in=legacy_dates,
+                    request__status=AnnualLeaveRequest.Status.APPROVED,
+                    request__deleted_at__isnull=True,
+                    deleted_at__isnull=True,
+                )
+                .exclude(request_id=request.id)
+                .values("balance_id", "local_date")
+                .annotate(total=Sum("minutes"))
+            )
+            used = {(row["balance_id"], row["local_date"]): row["total"] for row in approved}
+            for day in days:
+                if (
+                    not day.segments
+                    and used.get((day.balance_id, day.local_date), 0) + day.minutes > day.balance.day_minutes_snapshot
+                ):
+                    raise ValidationError(f"The leave request overlaps an approved request on {day.local_date}.")
         for day in days:
             debits[day.balance_id] -= day.minutes
         for balance_id, minutes in debits.items():
@@ -518,21 +542,15 @@ class AnnualLeaveService:
 
     @classmethod
     def approve(cls, request_id, actor, *, workspace=None, updated_at=None):
-        return cls._transition(
-            request_id, actor, AnnualLeaveRequest.Status.APPROVED, "", workspace, updated_at
-        )
+        return cls._transition(request_id, actor, AnnualLeaveRequest.Status.APPROVED, "", workspace, updated_at)
 
     @classmethod
     def reject(cls, request_id, actor, reason="", *, workspace=None, updated_at=None):
-        return cls._transition(
-            request_id, actor, AnnualLeaveRequest.Status.REJECTED, reason, workspace, updated_at
-        )
+        return cls._transition(request_id, actor, AnnualLeaveRequest.Status.REJECTED, reason, workspace, updated_at)
 
     @classmethod
     def cancel(cls, request_id, actor, reason="", *, workspace=None, updated_at=None):
-        return cls._transition(
-            request_id, actor, AnnualLeaveRequest.Status.CANCELLED, reason, workspace, updated_at
-        )
+        return cls._transition(request_id, actor, AnnualLeaveRequest.Status.CANCELLED, reason, workspace, updated_at)
 
     @classmethod
     def change_status(cls, request_id, actor, status, reason="", updated_at=None, *, workspace=None):

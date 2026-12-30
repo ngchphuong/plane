@@ -28,6 +28,13 @@ export interface IAnnualLeaveDayPayload {
   end_date?: string;
 }
 
+export interface IAnnualLeaveRangePayload {
+  from_date: string;
+  from_time: string;
+  to_date: string;
+  to_time: string;
+}
+
 export const pendingCountKey = (slug: string, userId: string) => ["annual-leave-pending", slug, userId] as const;
 
 interface IPeriodInput {
@@ -37,6 +44,10 @@ interface IPeriodInput {
   is_default: boolean;
   working_days?: IAnnualLeavePeriod["working_days"];
   holidays?: IAnnualLeavePeriod["holidays"];
+  work_start?: string;
+  lunch_start?: string;
+  lunch_end?: string;
+  work_end?: string;
 }
 
 interface IBalanceChange {
@@ -108,16 +119,30 @@ export class AnnualLeaveService extends APIService {
     return this.send<{ count: number }>("pending-count/");
   }
 
-  previewRequest(days: IAnnualLeaveDayPayload[]) {
-    return this.send<IAnnualLeavePreview>("requests/preview/", { method: "POST", data: { days } });
+  previewRequest(payload: IAnnualLeaveDayPayload[] | IAnnualLeaveRangePayload) {
+    return this.send<IAnnualLeavePreview>("requests/preview/", {
+      method: "POST",
+      data: Array.isArray(payload) ? { days: payload } : payload,
+    });
   }
 
-  createRequest(days: IAnnualLeaveDayPayload[], reason: string) {
-    return this.send<IAnnualLeaveRequest>("requests/", { method: "POST", data: { days, reason } });
+  createRequest(payload: IAnnualLeaveDayPayload[] | IAnnualLeaveRangePayload, reason: string) {
+    return this.send<IAnnualLeaveRequest>("requests/", {
+      method: "POST",
+      data: { ...(Array.isArray(payload) ? { days: payload } : payload), reason },
+    });
   }
 
-  updateRequest(id: string, days: IAnnualLeaveDayPayload[], reason: string, updated_at: string) {
-    return this.send<IAnnualLeaveRequest>(`requests/${id}/`, { method: "PATCH", data: { days, reason, updated_at } });
+  updateRequest(
+    id: string,
+    payload: IAnnualLeaveDayPayload[] | IAnnualLeaveRangePayload,
+    reason: string,
+    updated_at: string
+  ) {
+    return this.send<IAnnualLeaveRequest>(`requests/${id}/`, {
+      method: "PATCH",
+      data: { ...(Array.isArray(payload) ? { days: payload } : payload), reason, updated_at },
+    });
   }
 
   requestAction(id: string, action: "approve" | "reject" | "cancel", reason: string, updated_at: string) {

@@ -15,7 +15,7 @@ import type {
 } from "@plane/types";
 import type { AnnualLeaveService } from "@/services/annual-leave.service";
 import { RequestForm } from "./request-form";
-import { LeaveTable, RequestStatus, useLeaveFormat, userName } from "./shared";
+import { LeaveTable, RequestStatus, useLeaveAction, useLeaveFormat, userName } from "./shared";
 
 type Props = { open: (id: string) => void; api: AnnualLeaveService; refresh: () => Promise<void> };
 type MyLeaveProps = Props & {
@@ -94,14 +94,18 @@ export function MyLeave({ api, period, periods, overview, ledger, refresh, open 
 }
 
 type ListProps = {
+  api: AnnualLeaveService;
+  refresh: () => Promise<void>;
+  admin: boolean;
   requests: IAnnualLeaveRequest[];
   view: "history" | "approvals" | "reviewed";
   open: (id: string) => void;
 };
 
-export function Requests({ requests, view, open }: ListProps) {
+export function Requests({ requests, view, open, api, refresh, admin }: ListProps) {
   const { t } = useTranslation();
   const format = useLeaveFormat();
+  const { busy, error, run } = useLeaveAction();
   const empty = {
     history: "annual_leave.no_requests",
     approvals: "annual_leave.no_approvals",
@@ -109,7 +113,8 @@ export function Requests({ requests, view, open }: ListProps) {
   } as const;
   if (!requests.length) return <p className="py-8 text-center text-tertiary">{t(empty[view])}</p>;
   return (
-    <div className="pt-3">
+    <div className="space-y-3 pt-3">
+      {error}
       <LeaveTable
         headers={[
           ...(view !== "history" ? [t("annual_leave.employee")] : []),
@@ -121,15 +126,25 @@ export function Requests({ requests, view, open }: ListProps) {
         ]}
       >
         {requests.map((request) => {
+          const item = request as IAnnualLeaveRequest &
+            Partial<{ from_date: string; from_time: string; to_date: string; to_time: string }>;
           const dates = request.days.map((day) => day.local_date);
+          const leaveWindow = item.from_date
+            ? item.from_date +
+              (item.from_time ? " " + item.from_time : "") +
+              " – " +
+              (item.to_date ?? item.from_date) +
+              (item.to_time ? " " + item.to_time : "")
+            : dates
+                .slice(0, 2)
+                .map((date) => format.date(date))
+                .join(" · ");
           return (
             <TableRow key={request.id} interactive onClick={() => open(request.id)}>
               {view !== "history" && <TableCell>{userName(request.employee)}</TableCell>}
               <TableCell>{format.date(request.created_at)}</TableCell>
               <TableCell>
-                {dates.slice(0, 2).map((date) => (
-                  <p key={date}>{format.date(date)}</p>
-                ))}
+                <p>{leaveWindow}</p>
                 {dates.length > 2 && <p className="text-tertiary">+{dates.length - 2}</p>}
               </TableCell>
               <TableCell>{format.duration(request.total_minutes)}</TableCell>
@@ -142,17 +157,73 @@ export function Requests({ requests, view, open }: ListProps) {
                 </>
               )}
               <TableCell>
-                <Button
-                  size="sm"
-                  stretch="auto"
-                  variant="secondary"
-                  label={t("common.view")}
-                  aria-label={`${t("annual_leave.request_details")} · ${userName(request.employee)} · ${dates[0]}`}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    open(request.id);
-                  }}
-                />
+                <div className="flex flex-wrap gap-1">
+                  {view === "approvals" && request.status === "pending" && (
+                    <>
+                      <Button
+                        size="sm"
+                        stretch="auto"
+                        variant="primary"
+                        label={t("annual_leave.approve")}
+                        disabled={busy}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          if (!window.confirm(t("annual_leave.confirm_approve"))) return;
+                          void run(async () => {
+                            await api.requestAction(request.id, "approve", "", request.updated_at);
+                            await refresh();
+                          });
+                        }}
+                      />
+                      <Button
+                        size="sm"
+                        stretch="auto"
+                        variant="secondary"
+                        label={t("annual_leave.reject")}
+                        disabled={busy}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          const reason = window.prompt(t("annual_leave.reason"), "");
+                          if (reason === null || (!admin && !reason.trim())) return;
+                          void run(async () => {
+                            await api.requestAction(request.id, "reject", reason, request.updated_at);
+                            await refresh();
+                          });
+                        }}
+                      />
+                      {admin && (
+                        <Button
+                          size="sm"
+                          stretch="auto"
+                          variant="secondary"
+                          label={t("annual_leave.cancel_request")}
+                          disabled={busy}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            const reason = window.prompt(t("annual_leave.reason"), "");
+                            if (reason === null) return;
+                            void run(async () => {
+                              await api.requestAction(request.id, "cancel", reason, request.updated_at);
+                              await refresh();
+                            });
+                          }}
+                        />
+                      )}
+                    </>
+                  )}
+                  <Button
+                    size="sm"
+                    stretch="auto"
+                    variant="secondary"
+                    label={t("common.view")}
+                    aria-label={t("annual_leave.request_details")}
+                    disabled={busy}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      open(request.id);
+                    }}
+                  />
+                </div>
               </TableCell>
             </TableRow>
           );

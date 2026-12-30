@@ -270,6 +270,16 @@
     "save_calendar": "Save calendar",
     "calendar_saved": "Calendar saved.",
     "duplicate_holiday": "Each holiday needs a different date.",
-    "load_error": "Could not load Annual Leave."
+    "load_error": "Could not load Annual Leave.",
+    "computed_duration": "Working time",
+    "confirm_approve": "Approve this leave request?",
+    "from_time": "From time",
+    "invalid_window": "Choose an end after the start.",
+    "lunch_end": "Lunch end",
+    "lunch_start": "Lunch start",
+    "schedule_hint": "Weekends, holidays and non-working periods are excluded.",
+    "to_time": "To time",
+    "work_end": "Work end",
+    "work_start": "Work start"
   }
 }

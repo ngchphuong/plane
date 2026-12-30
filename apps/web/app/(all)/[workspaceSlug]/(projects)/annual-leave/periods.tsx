@@ -35,6 +35,11 @@ type Props = {
   refresh: () => Promise<unknown>;
 };
 
+function clockMinutes(value: string) {
+  const [hour, minute] = value.split(":").map(Number);
+  return Number.isInteger(hour) && Number.isInteger(minute) ? hour * 60 + minute : NaN;
+}
+
 export function Periods({ api, periods, timezone, selectYear, refresh }: Props) {
   const { t } = useTranslation();
   const format = useLeaveFormat();
@@ -155,8 +160,27 @@ function PeriodDialog({
     return String(period?.year ?? candidate);
   });
   const [name, setName] = useState(period?.name);
-  const [hours, setHours] = useState(String(period ? period.default_day_minutes / 60 : 8));
+  const [workStart, setWorkStart] = useState(period?.work_start ?? "08:00");
+  const [lunchStart, setLunchStart] = useState(period?.lunch_start ?? "12:00");
+  const [lunchEnd, setLunchEnd] = useState(period?.lunch_end ?? "13:00");
+  const [workEnd, setWorkEnd] = useState(period?.work_end ?? "17:00");
   const [isDefault, setDefault] = useState(period?.is_default ?? periods.length === 0);
+  const start = clockMinutes(workStart);
+  const end = clockMinutes(workEnd);
+  const pauseStart = clockMinutes(lunchStart);
+  const pauseEnd = clockMinutes(lunchEnd);
+  const computedMinutes =
+    Number.isFinite(start) && Number.isFinite(end) && end > start
+      ? Math.max(
+          0,
+          end -
+            start -
+            (Number.isFinite(pauseStart) && Number.isFinite(pauseEnd)
+              ? Math.max(0, Math.min(end, pauseEnd) - Math.max(start, pauseStart))
+              : 0)
+        )
+      : 0;
+  const computedHours = computedMinutes / 60;
   const periodName = name ?? `${t("annual_leave.title")} ${year}`;
 
   return (
@@ -172,7 +196,14 @@ function PeriodDialog({
           onSubmit={(event) => {
             event.preventDefault();
             void run(async () => {
-              const data = { name: periodName.trim(), default_day_hours: Number(hours) };
+              const data = {
+                name: periodName.trim(),
+                default_day_hours: computedHours,
+                work_start: workStart,
+                lunch_start: lunchStart,
+                lunch_end: lunchEnd,
+                work_end: workEnd,
+              };
               if (period)
                 await api.updatePeriod(
                   period.id,
@@ -218,15 +249,33 @@ function PeriodDialog({
                     size="xl"
                     orientation="vertical"
                     label={t("annual_leave.hours_per_day")}
-                    required
                     type="number"
-                    min={0.5}
-                    max={24}
-                    step={0.5}
-                    value={hours}
-                    onChange={(event) => setHours(event.target.value)}
+                    readOnly
+                    value={computedHours ? String(computedHours) : ""}
                   />
                 </div>
+                <div className="grid grid-cols-2 gap-3">
+                  {(
+                    [
+                      ["work_start", workStart, setWorkStart],
+                      ["lunch_start", lunchStart, setLunchStart],
+                      ["lunch_end", lunchEnd, setLunchEnd],
+                      ["work_end", workEnd, setWorkEnd],
+                    ] as const
+                  ).map(([field, value, setter]) => (
+                    <InputField
+                      key={field}
+                      size="xl"
+                      orientation="vertical"
+                      type="time"
+                      required
+                      label={t("annual_leave." + field)}
+                      value={value}
+                      onChange={(event) => setter(event.target.value)}
+                    />
+                  ))}
+                </div>
+                <p className="text-body-xs-regular text-secondary">{t("annual_leave.schedule_hint")}</p>
                 {period && <p className="text-body-xs-regular text-secondary">{t("annual_leave.conversion_hint")}</p>}
                 <Checkbox
                   checked={isDefault}
@@ -246,7 +295,7 @@ function PeriodDialog({
               variant="primary"
               type="submit"
               loading={busy}
-              disabled={!periodName.trim() || !year || !hours}
+              disabled={!periodName.trim() || !year || !computedMinutes}
               label={t(period ? "save_changes" : "common.create")}
             />
           </DialogActions>
