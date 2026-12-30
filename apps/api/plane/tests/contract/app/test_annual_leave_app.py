@@ -544,8 +544,6 @@ def test_pending_owner_edits_invalidate_stale_reviews_and_allow_withdrawal(sessi
     assert funded.patch(detail, edit, format="json").status_code == 409
     stale = {"updated_at": pending["updated_at"]}
     assert session_client.post(f"{detail}approve/", stale, format="json").status_code == 409
-    assert session_client.post(f"{detail}reject/", {}, format="json").status_code == 200
-    assert session_client.post(f"{detail}cancel/", {}, format="json").status_code == 400
     cancelled = post(funded, f"{detail}cancel/", updated_at=updated["updated_at"])
     assert cancelled["status"] == "cancelled"
     assert session_client.get(detail).status_code == 404

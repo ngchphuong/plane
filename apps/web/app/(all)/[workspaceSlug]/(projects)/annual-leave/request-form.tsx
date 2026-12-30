@@ -38,7 +38,8 @@ type WindowFields = {
   segments?: Array<{ date?: string; local_date?: string; from_time?: string; to_time?: string; minutes?: number }>;
 };
 
-const asWindow = (request?: IAnnualLeaveRequest) => request as IAnnualLeaveRequest & WindowFields;
+const EMPTY_REQUEST = { days: [], reason: "" } as unknown as IAnnualLeaveRequest;
+const asWindow = (request?: IAnnualLeaveRequest) => (request ?? EMPTY_REQUEST) as IAnnualLeaveRequest & WindowFields;
 const periodTime = (periods: IAnnualLeavePeriod[], year: number, field: string, fallback: string) =>
   String(
     (periods.find((period) => period.year === year) as unknown as Record<string, unknown> | undefined)?.[field] ??
