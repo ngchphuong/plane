@@ -13,7 +13,8 @@ import { useTranslation } from "@plane/i18n";
 import type { IAnnualLeaveBreakdown, TAnnualLeaveRequestStatus, IUserLite } from "@plane/types";
 
 export function userName(user: IUserLite | null) {
-  return user?.display_name || [user?.first_name, user?.last_name].join(" ").trim() || user?.email || "—";
+  const fullName = [user?.first_name, user?.last_name].filter(Boolean).join(" ").trim();
+  return fullName || user?.display_name || user?.email || "—";
 }
 
 export function useLeaveFormat() {
