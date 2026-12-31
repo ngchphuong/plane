@@ -20,10 +20,11 @@ from plane.utils.html_processor import strip_tags
 from plane.utils.path_validator import sanitize_filename
 from plane.db.mixins import SoftDeletionManager, ChangeTrackerMixin
 from plane.utils.exception_logger import log_exception
+from .base import BaseModel
 from .project import ProjectBaseModel
 from plane.utils.uuid import convert_uuid_to_integer
 from .description import Description
-from .state import StateGroup
+from .state import State, StateGroup
 
 
 def get_default_properties():
@@ -126,6 +127,9 @@ class Issue(ChangeTrackerMixin, ProjectBaseModel):
         related_name="state_issue",
     )
     point = models.IntegerField(validators=[MinValueValidator(0), MaxValueValidator(12)], null=True, blank=True)
+    estimated_minutes = models.PositiveIntegerField(null=True, blank=True, validators=[MinValueValidator(1)])
+    actual_minutes = models.PositiveBigIntegerField(default=0, editable=False)
+    remaining_minutes = models.PositiveIntegerField(null=True, editable=False)
     estimate_point = models.ForeignKey(
         "db.EstimatePoint",
         on_delete=models.SET_NULL,
@@ -182,6 +186,7 @@ class Issue(ChangeTrackerMixin, ProjectBaseModel):
         kwargs = self._sync_completed_at(kwargs)
 
         if self._state.adding:
+            self.remaining_minutes = self.estimated_minutes
             with transaction.atomic():
                 # Create a lock for this specific project using a transaction-level advisory lock
                 # This ensures only one transaction per project can execute this code at a time
@@ -227,15 +232,8 @@ class Issue(ChangeTrackerMixin, ProjectBaseModel):
 
     def _ensure_default_state(self):
         """Assign a default state when none is set."""
-        if self.state is not None:
-            return
-        try:
-            from plane.db.models import State
-
-            default_state = State.objects.filter(~models.Q(is_triage=True), project=self.project, default=True).first()
-            self.state = default_state or State.objects.filter(~models.Q(is_triage=True), project=self.project).first()
-        except ImportError as e:
-            log_exception(e)
+        if self.state_id is None:
+            self.state = State.objects.default_for_project(self.project_id)
 
     def _sync_completed_at(self, kwargs):
         """Update completed_at when state changes. Returns kwargs."""
@@ -253,6 +251,19 @@ class Issue(ChangeTrackerMixin, ProjectBaseModel):
         if update_fields is not None:
             kwargs["update_fields"] = list(set(update_fields) | {"completed_at"})
         return kwargs
+
+
+class IssueWorkLog(BaseModel):
+    # created_by is the contributor. Imported legacy totals have no known contributor.
+    issue = models.ForeignKey(Issue, related_name="work_logs", on_delete=models.CASCADE)
+    minutes = models.PositiveIntegerField(validators=[MinValueValidator(1)])
+    started_at = models.DateTimeField()
+    description_html = models.TextField(blank=True, default="")
+
+    class Meta:
+        db_table = "issue_work_logs"
+        ordering = ("-started_at", "-created_at", "-id")
+        constraints = [models.CheckConstraint(condition=Q(minutes__gt=0), name="positive_work_log_minutes")]
 
 
 class IssueBlocker(ProjectBaseModel):

@@ -309,9 +309,14 @@ def notifications(
                 assignee__in=Subquery(project_members),
             ).values_list("assignee", flat=True)
 
+            # Notify everyone responsible for the issue. Assignees and the creator
+            # are included even when they never explicitly subscribed.
+            recipient_ids = set(issue_subscribers) | set(issue_assignees)
+            if issue.created_by_id:
+                recipient_ids.add(issue.created_by_id)
             issue_subscribers = [
                 subscriber_id
-                for subscriber_id in set(issue_subscribers) - {uuid.UUID(actor_id)}
+                for subscriber_id in recipient_ids - {uuid.UUID(actor_id)}
                 if not issue_hidden_from_guest_user(subscriber_id, project_id, issue_id)
             ]
 
@@ -419,6 +424,7 @@ def notifications(
                                 receiver_id=subscriber,
                                 entity_identifier=issue_id,
                                 entity_name="issue",
+                                entity="issue",
                                 data={
                                     "issue": {
                                         "id": str(issue_id),
@@ -491,6 +497,7 @@ def notifications(
                                     receiver_id=mention_id,
                                     entity_identifier=issue_id,
                                     entity_name="issue",
+                                    entity="issue",
                                     data={
                                         "issue": {
                                             "id": str(issue_id),
@@ -584,6 +591,7 @@ def notifications(
                                     receiver_id=mention_id,
                                     entity_identifier=issue_id,
                                     entity_name="issue",
+                                    entity="issue",
                                     data={
                                         "issue": {
                                             "id": str(issue_id),
@@ -633,6 +641,7 @@ def notifications(
                                         receiver_id=mention_id,
                                         entity_identifier=issue_id,
                                         entity_name="issue",
+                                        entity="issue",
                                         data={
                                             "issue": {
                                                 "id": str(issue_id),
@@ -676,6 +685,12 @@ def notifications(
             # Bulk create notifications
             Notification.objects.bulk_create(bulk_notifications, batch_size=100)
             EmailNotificationLog.objects.bulk_create(bulk_email_logs, batch_size=100, ignore_conflicts=True)
+            if bulk_email_logs:
+                # Dispatch immediately. The beat schedule remains a recovery path
+                # for logs created while workers are restarting.
+                from plane.bgtasks.email_notification_task import stack_email_notification
+
+                stack_email_notification.delay()
         return
     except Exception as e:
         log_exception(e)

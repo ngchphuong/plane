@@ -45,12 +45,7 @@ export const StateItem = observer(function StateItem(props: TStateItem) {
   const [isDraggedOver, setIsDraggedOver] = useState(false);
   const [closestEdge, setClosestEdge] = useState<string | null>(null);
   // derived values
-  const isDraggable = totalStates === 1 ? false : true;
-  const commonStateItemListProps = {
-    stateCount: totalStates,
-    state: state,
-    setUpdateStateModal: setUpdateStateModal,
-  };
+  const isDraggable = totalStates !== 1;
 
   const handleStateSequence = useCallback(
     async (payload: Partial<IState>) => {
@@ -139,18 +134,13 @@ export const StateItem = observer(function StateItem(props: TStateItem) {
           stateItemClassName
         )}
       >
-        {disabled ? (
-          <StateItemTitle {...commonStateItemListProps} disabled />
-        ) : (
-          <StateItemTitle
-            {...commonStateItemListProps}
-            disabled={false}
-            stateOperationsCallbacks={{
-              markStateAsDefault: stateOperationsCallbacks.markStateAsDefault,
-              deleteState: stateOperationsCallbacks.deleteState,
-            }}
-          />
-        )}
+        <StateItemTitle
+          stateCount={totalStates}
+          state={state}
+          setUpdateStateModal={setUpdateStateModal}
+          disabled={disabled}
+          stateOperationsCallbacks={stateOperationsCallbacks}
+        />
       </div>
       {/* draggable drop bottom indicator */}
       <DropIndicator isVisible={isDraggedOver && closestEdge === "bottom"} />

@@ -105,3 +105,10 @@ def test_open_default_state_without_a_cancelled_state_is_skipped(project, backlo
 
     assert _state_after_close(stale_issue) == backlog.id
     activity.assert_not_called()
+
+
+def test_auto_close_cannot_confirm_actual_time(cancelled, stale_issue, backlog, activity):
+    cancelled.require_actual_time_on_entry = True
+    cancelled.save()
+    assert _state_after_close(stale_issue) == backlog.id
+    activity.assert_not_called()

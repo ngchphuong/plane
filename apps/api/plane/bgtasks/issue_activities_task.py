@@ -1548,6 +1548,40 @@ def create_intake_activity(
         )
 
 
+def track_work_log(
+    requested_data,
+    current_instance,
+    issue_id,
+    project_id,
+    workspace_id,
+    actor_id,
+    issue_activities,
+    epoch,
+):
+    """Record a work-log change in the normal issue activity stream."""
+    data = json.loads(requested_data) if requested_data else {}
+    work_log = data.get("work_log") or {}
+    action = work_log.get("action", "created")
+    minutes = work_log.get("minutes")
+    old_minutes = work_log.get("old_minutes")
+    comments = {"created": "logged work", "updated": "updated work log", "deleted": "deleted work log"}
+    issue_activities.append(
+        IssueActivity(
+            issue_id=issue_id,
+            project_id=project_id,
+            workspace_id=workspace_id,
+            actor_id=actor_id,
+            verb=action,
+            field="work_log",
+            old_value=str(old_minutes) if old_minutes is not None else None,
+            new_value=str(minutes) if minutes is not None else None,
+            new_identifier=work_log.get("id"),
+            comment=comments.get(action, "updated work log"),
+            epoch=epoch,
+        )
+    )
+
+
 # Receive message from room group
 @shared_task
 def issue_activity(
@@ -1589,6 +1623,9 @@ def issue_activity(
         ACTIVITY_MAPPER = {
             "issue.activity.created": create_issue_activity,
             "issue.activity.updated": update_issue_activity,
+            "worklog.activity.created": track_work_log,
+            "worklog.activity.updated": track_work_log,
+            "worklog.activity.deleted": track_work_log,
             "issue.activity.deleted": delete_issue_activity,
             "comment.activity.created": create_comment_activity,
             "comment.activity.updated": update_comment_activity,

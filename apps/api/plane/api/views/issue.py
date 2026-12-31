@@ -96,6 +96,7 @@ from .base import BaseAPIView
 from plane.utils.host import base_host
 from plane.utils.issue_delete import delete_issue
 from plane.utils.serializers import writable_data
+from plane.utils.work_logs import work_log_snapshot
 from plane.utils.issue_relation_mapper import get_actual_relation
 from plane.bgtasks.webhook_task import model_activity, webhook_activity
 from plane.app.permissions import ROLE
@@ -503,6 +504,8 @@ class IssueListCreateAPIEndpoint(BaseAPIView):
         serializer = IssueSerializer(
             data=request.data,
             context={
+                "actor_id": request.user.id,
+                "slug": slug,
                 "project_id": project_id,
                 "workspace_id": project.workspace_id,
                 "default_assignee_id": project.default_assignee_id,
@@ -690,6 +693,8 @@ class IssueDetailAPIEndpoint(BaseAPIView):
                     issue,
                     data=request.data,
                     context={
+                        "actor_id": request.user.id,
+                        "slug": slug,
                         "project_id": project_id,
                         "workspace_id": project.workspace_id,
                     },
@@ -722,6 +727,8 @@ class IssueDetailAPIEndpoint(BaseAPIView):
                         slug=slug,
                         origin=base_host(request=request, is_app=True),
                     )
+                    if getattr(serializer, "_work_log_applied", False):
+                        return Response(work_log_snapshot(serializer.instance), status=status.HTTP_200_OK)
                     return Response(serializer.data, status=status.HTTP_200_OK)
                 return Response(
                     # If the serializer is not valid, respond with 400 bad
@@ -753,6 +760,8 @@ class IssueDetailAPIEndpoint(BaseAPIView):
                 serializer = IssueSerializer(
                     data=request.data,
                     context={
+                        "actor_id": request.user.id,
+                        "slug": slug,
                         "project_id": project_id,
                         "workspace_id": project.workspace_id,
                         "default_assignee_id": project.default_assignee_id,
@@ -828,7 +837,12 @@ class IssueDetailAPIEndpoint(BaseAPIView):
         serializer = IssueSerializer(
             issue,
             data=request.data,
-            context={"project_id": project_id, "workspace_id": project.workspace_id},
+            context={
+                "actor_id": request.user.id,
+                "slug": slug,
+                "project_id": project_id,
+                "workspace_id": project.workspace_id,
+            },
             partial=True,
         )
         if serializer.is_valid():
@@ -868,6 +882,8 @@ class IssueDetailAPIEndpoint(BaseAPIView):
                 slug=slug,
                 origin=base_host(request=request, is_app=True),
             )
+            if getattr(serializer, "_work_log_applied", False):
+                return Response(work_log_snapshot(serializer.instance), status=status.HTTP_200_OK)
             return Response(serializer.data, status=status.HTTP_200_OK)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 

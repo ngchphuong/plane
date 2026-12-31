@@ -263,6 +263,8 @@ class IntakeIssueViewSet(BaseViewSet):
         serializer = IssueCreateSerializer(
             data=request.data.get("issue"),
             context={
+                "actor_id": request.user.id,
+                "slug": slug,
                 "project_id": project_id,
                 "workspace_id": project.workspace_id,
                 "default_assignee_id": project.default_assignee_id,
@@ -419,7 +421,15 @@ class IntakeIssueViewSet(BaseViewSet):
             issue_current_instance = json.dumps(IssueDetailSerializer(issue).data, cls=DjangoJSONEncoder)
 
             issue_serializer = IssueCreateSerializer(
-                issue, data=issue_data, partial=True, context={"project_id": project_id, "allow_triage_state": True}
+                issue,
+                data=issue_data,
+                partial=True,
+                context={
+                    "actor_id": request.user.id,
+                    "slug": slug,
+                    "project_id": project_id,
+                    "allow_triage_state": True,
+                },
             )
             # Read-only fields are ignored on save, so they are not reported as changes either.
             issue_requested_data = json.dumps(writable_data(issue_serializer, issue_data), cls=DjangoJSONEncoder)

@@ -12,6 +12,7 @@ from bs4 import BeautifulSoup
 from celery import shared_task
 from django.core.mail import EmailMultiAlternatives, get_connection
 from django.template.loader import render_to_string
+from django.conf import settings
 
 # Django imports
 from django.utils import timezone
@@ -169,9 +170,14 @@ def send_email_notification(issue_id, notification_data, receiver_id, email_noti
             # get the redis instance
             ri = redis_instance()
             base_api = ri.get(str(issue_id)).decode() if ri.get(str(issue_id)) else None
+            base_api = base_api or settings.APP_BASE_URL or settings.WEB_URL
 
             # Skip if base api is not present
             if not base_api:
+                EmailNotificationLog.objects.filter(pk__in=email_notification_ids, sent_at__isnull=True).update(
+                    processed_at=None
+                )
+                release_lock(lock_id=lock_id)
                 return
 
             data = create_payload(notification_data=notification_data)
@@ -301,6 +307,9 @@ def send_email_notification(issue_id, notification_data, receiver_id, email_noti
                 return
             except Exception as e:
                 log_exception(e)
+                EmailNotificationLog.objects.filter(pk__in=email_notification_ids, sent_at__isnull=True).update(
+                    processed_at=None
+                )
                 # release the lock
                 release_lock(lock_id=lock_id)
                 return

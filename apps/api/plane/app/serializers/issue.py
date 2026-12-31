@@ -6,7 +6,7 @@
 from django.utils import timezone
 from django.core.validators import URLValidator
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 
 # Third Party imports
 from rest_framework import serializers
@@ -45,6 +45,8 @@ from plane.db.models import (
     ProjectMember,
     EstimatePoint,
 )
+from plane.utils.serializers import validate_issue_work_time
+from plane.utils.work_logs import WorkLogSerializer, queue_work_log_activity, update_issue_work_time
 from plane.utils.content_validator import (
     validate_html_content,
     validate_binary_data,
@@ -101,6 +103,8 @@ class IssueCreateSerializer(BaseSerializer):
     )
     project_id = serializers.UUIDField(source="project.id", read_only=True)
     workspace_id = serializers.UUIDField(source="workspace.id", read_only=True)
+
+    work_log = WorkLogSerializer(required=False, write_only=True)
 
     class Meta:
         model = Issue
@@ -210,6 +214,7 @@ class IssueCreateSerializer(BaseSerializer):
         ):
             raise serializers.ValidationError("Estimate point is not valid please pass a valid estimate_point_id")
 
+        validate_issue_work_time(self.instance, attrs, self.context)
         return attrs
 
     def create(self, validated_data):
@@ -289,7 +294,18 @@ class IssueCreateSerializer(BaseSerializer):
 
         return issue
 
+    @transaction.atomic
     def update(self, instance, validated_data):
+        self._work_log_applied = "work_log" in validated_data
+        instance = update_issue_work_time(instance, validated_data, self.context.get("actor_id"))
+        if getattr(instance, "_work_log_event", None):
+            self._work_log_event = instance._work_log_event
+            queue_work_log_activity(
+                issue_id=instance.pk,
+                project_id=instance.project_id,
+                actor_id=self.context.get("actor_id"),
+                payload={"work_log": instance._work_log_event},
+            )
         assignees = validated_data.pop("assignee_ids", None)
         labels = validated_data.pop("label_ids", None)
 
@@ -815,6 +831,9 @@ class IssueSerializer(DynamicBaseSerializer):
             "sort_order",
             "completed_at",
             "estimate_point",
+            "estimated_minutes",
+            "actual_minutes",
+            "remaining_minutes",
             "priority",
             "start_date",
             "target_date",
@@ -872,6 +891,9 @@ class IssueListDetailSerializer(serializers.Serializer):
             "sort_order": instance.sort_order,
             "completed_at": instance.completed_at,
             "estimate_point": instance.estimate_point_id,
+            "estimated_minutes": instance.estimated_minutes,
+            "actual_minutes": instance.actual_minutes,
+            "remaining_minutes": instance.remaining_minutes,
             "priority": instance.priority,
             "start_date": instance.start_date,
             "target_date": instance.target_date,

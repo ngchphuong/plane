@@ -9,6 +9,8 @@ import { API_BASE_URL } from "@plane/constants";
 import { EIssueServiceType } from "@plane/types";
 import type {
   TIssueParams,
+  TWorkLogInput,
+  TWorkLogSummary,
   IIssueDisplayProperties,
   TBulkOperationsPayload,
   TIssue,
@@ -223,7 +225,31 @@ export class IssueService extends APIService {
       });
   }
 
-  async patchIssue(workspaceSlug: string, projectId: string, issueId: string, data: Partial<TIssue>): Promise<any> {
+  async workLogs(
+    workspaceSlug: string,
+    projectId: string,
+    issueId: string,
+    request:
+      | { method: "get" }
+      | { method: "post"; data: TWorkLogInput }
+      | { method: "patch"; id: string; data: TWorkLogInput }
+      | { method: "delete"; id: string }
+  ): Promise<TWorkLogSummary> {
+    const path = `/api/workspaces/${workspaceSlug}/projects/${projectId}/issues/${issueId}/work-logs/`;
+    const response = await this.request({
+      method: request.method,
+      url: "id" in request ? `${path}${request.id}/` : path,
+      data: "data" in request ? request.data : undefined,
+    });
+    return response.data;
+  }
+
+  async patchIssue(
+    workspaceSlug: string,
+    projectId: string,
+    issueId: string,
+    data: Partial<TIssue> & { work_log?: TWorkLogInput }
+  ): Promise<any> {
     return this.patch(`/api/workspaces/${workspaceSlug}/projects/${projectId}/${this.serviceType}/${issueId}/`, data)
       .then((response) => response?.data)
       .catch((error) => {

@@ -123,7 +123,7 @@ def close_old_issues():
                 # Only a live cancelled state of this project can be used
                 cancelled_states = State.objects.filter(project_id=project_id, group="cancelled")
                 close_state = cancelled_states.filter(pk=project.default_state_id).first() or cancelled_states.first()
-                if close_state is None:
+                if close_state is None or close_state.require_actual_time_on_entry:
                     continue
 
                 issues_to_update = []

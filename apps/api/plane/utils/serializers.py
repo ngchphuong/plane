@@ -4,12 +4,52 @@
 
 # Third party imports
 from rest_framework import serializers
+from rest_framework.exceptions import PermissionDenied
 
 # Module imports
-from plane.db.models import StateGroup
+from plane.app.permissions import ROLE, is_project_or_workspace_admin
+from plane.db.models import IssueAssignee, ProjectMember, State, StateGroup
 
 # Set by the server: created_by and updated_by in BaseModel.save(), deleted_at on delete
 AUDIT_FIELDS = ("created_by", "updated_by", "deleted_at")
+
+
+def validate_issue_work_time(issue, data, context):
+    """Each guarded state change requires a new log, regardless of earlier logs."""
+    if issue is not None and "state" in data and data["state"] is None:
+        data["state"] = State.objects.default_for_project(issue.project_id)
+    target = data.get("state")
+    changing = issue is not None and target and target.pk != issue.state_id
+    logging_work = "work_log" in data
+    if changing and target.require_actual_time_on_entry and not logging_work:
+        raise serializers.ValidationError({"work_log": "WORK_LOG_REQUIRED"})
+    if logging_work and not changing:
+        raise serializers.ValidationError({"work_log": "Use the work log endpoint outside a state change."})
+
+    estimating = "estimated_minutes" in data and data["estimated_minutes"] != getattr(issue, "estimated_minutes", None)
+    if not logging_work and not estimating:
+        return
+    actor_id = context.get("actor_id")
+    if not actor_id:
+        raise PermissionDenied("Work item time requires an authenticated user.")
+    project_id = context["project_id"]
+    if is_project_or_workspace_admin(actor_id, project_id, context["slug"]):
+        return
+    if not ProjectMember.objects.filter(
+        project_id=project_id, member_id=actor_id, is_active=True, role__gte=ROLE.MEMBER.value
+    ).exists():
+        raise PermissionDenied("Only members and admins can log work.")
+    if not estimating:
+        return
+
+    # A reassignment in the same PATCH cannot grant write access to the time fields.
+    if issue is not None:
+        assigned = IssueAssignee.objects.filter(issue=issue, assignee_id=actor_id).exists()
+    else:
+        assignees = data.get("assignee_ids") or data.get("assignees") or [context.get("default_assignee_id")]
+        assigned = actor_id in assignees
+    if not assigned:
+        raise PermissionDenied("Only assignees and admins can edit the original estimate.")
 
 
 def validate_auto_close_state(project, data):
@@ -48,4 +88,8 @@ def writable_data(serializer, data):
     Read-only fields are ignored on save, so callers use this to keep them out of
     activity and webhook payloads too.
     """
-    return {key: value for key, value in data.items() if not getattr(serializer.fields.get(key), "read_only", False)}
+    return {
+        key: value
+        for key, value in data.items()
+        if key != "work_log" and not getattr(serializer.fields.get(key), "read_only", False)
+    }

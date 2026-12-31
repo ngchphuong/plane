@@ -423,7 +423,12 @@ class IntakeIssueDetailAPIEndpoint(BaseAPIView):
             issue_serializer = IssueSerializer(
                 issue,
                 data=issue_data,
-                context={"project_id": project_id, "workspace_id": issue.workspace_id},
+                context={
+                    "actor_id": request.user.id,
+                    "slug": slug,
+                    "project_id": project_id,
+                    "workspace_id": issue.workspace_id,
+                },
                 partial=True,
             )
 

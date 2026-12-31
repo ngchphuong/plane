@@ -7,7 +7,7 @@
 import { useState } from "react";
 import { observer } from "mobx-react";
 import type { Control } from "react-hook-form";
-import { Controller } from "react-hook-form";
+import { Controller, useWatch } from "react-hook-form";
 import { Icon as PropelIcon } from "@makeplane/propel/components/icon";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@makeplane/propel/components/menu";
 import { Pill } from "@makeplane/propel/components/pill";
@@ -30,11 +30,13 @@ import { PrioritySelect } from "@/components/dropdowns/priority/priority-select"
 import { StateSelect } from "@/components/dropdowns/state/state-select";
 import { ParentIssuesListModal } from "@/components/issues/parent-issues-list-modal";
 import { IssueIdentifier } from "@/components/issues/issue-detail/issue-identifier";
+import { WorkItemTimeInput } from "@/components/issues/work-item-time-input";
 // hooks
 import { useProjectEstimates } from "@/hooks/store/estimates";
 import { useProject } from "@/hooks/store/use-project";
 import { useProjectState } from "@/hooks/store/use-project-state";
 import { useUserProfile } from "@/hooks/store/user";
+import { useCanEditWorkItemTime } from "@/hooks/use-can-edit-work-item-time";
 import { usePlatformOS } from "@/hooks/use-platform-os";
 
 type TIssueDefaultPropertiesProps = {
@@ -74,6 +76,8 @@ export const IssueDefaultProperties = observer(function IssueDefaultProperties(p
   const { getProjectDefaultStateId } = useProjectState();
   const { isMobile } = usePlatformOS();
   const { data: userProfile } = useUserProfile();
+  const selectedAssignees = useWatch({ control, name: "assignee_ids" });
+  const canEditTime = useCanEditWorkItemTime(projectId ?? undefined, selectedAssignees);
   // derived values
   const projectDetails = getProjectById(projectId);
 
@@ -256,6 +260,29 @@ export const IssueDefaultProperties = observer(function IssueDefaultProperties(p
               placeholder={t("estimate")}
               tabIndex={getIndex("estimate_point")}
             />
+          )}
+        />
+      )}
+      {!id && !isDraft && (
+        <Controller
+          control={control}
+          name="estimated_minutes"
+          disabled={!canEditTime}
+          render={({ field }) => (
+            <div className="w-52 max-w-full">
+              <WorkItemTimeInput
+                key={projectId}
+                orientation="horizontal"
+                label={t("work_item_time.estimated")}
+                value={field.value}
+                onChange={(minutes) => {
+                  field.onChange(minutes ?? null);
+                  handleFormChange();
+                }}
+                tabIndex={getIndex("estimated_minutes")}
+                disabled={field.disabled}
+              />
+            </div>
           )}
         />
       )}

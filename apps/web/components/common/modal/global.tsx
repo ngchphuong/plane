@@ -7,6 +7,9 @@
 import { lazy, Suspense } from "react";
 import { observer } from "mobx-react";
 
+import { useIssueDetail } from "@/hooks/store/use-issue-detail";
+import { LogWorkModal } from "@/components/issues/log-work-modal";
+
 const ProfileSettingsModal = lazy(() =>
   import("@/components/settings/profile/modal").then((module) => ({
     default: module.ProfileSettingsModal,
@@ -24,9 +27,13 @@ type TGlobalModalsProps = {
  * - Profile settings modal
  */
 export const GlobalModals = observer(function GlobalModals(_props: TGlobalModalsProps) {
+  const { timeEntry } = useIssueDetail();
   return (
-    <Suspense fallback={null}>
-      <ProfileSettingsModal />
-    </Suspense>
+    <>
+      {timeEntry && <LogWorkModal entry={timeEntry} />}
+      <Suspense fallback={null}>
+        <ProfileSettingsModal />
+      </Suspense>
+    </>
   );
 });

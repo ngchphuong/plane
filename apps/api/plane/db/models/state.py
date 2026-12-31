@@ -11,6 +11,7 @@ from django.db.models import Q
 from .project import ProjectBaseModel
 from plane.db.mixins import SoftDeletionManager
 
+
 class StateGroup(models.TextChoices):
     BACKLOG = "backlog", "Backlog"
     UNSTARTED = "unstarted", "Unstarted"
@@ -68,6 +69,10 @@ class StateManager(SoftDeletionManager):
     def get_queryset(self):
         return super().get_queryset().exclude(group=StateGroup.TRIAGE.value)
 
+    def default_for_project(self, project_id):
+        default_state = self.filter(project_id=project_id, is_triage=False, default=True).first()
+        return default_state or self.filter(project_id=project_id, is_triage=False).first()
+
 
 class TriageStateManager(SoftDeletionManager):
     """Manager for triage states only"""
@@ -89,6 +94,7 @@ class State(ProjectBaseModel):
     )
     is_triage = models.BooleanField(default=False)
     default = models.BooleanField(default=False)
+    require_actual_time_on_entry = models.BooleanField(default=False)
     external_source = models.CharField(max_length=255, null=True, blank=True)
     external_id = models.CharField(max_length=255, blank=True, null=True)
 

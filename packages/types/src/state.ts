@@ -10,6 +10,7 @@ export interface IState {
   readonly id: string;
   color: string;
   default: boolean;
+  require_actual_time_on_entry?: boolean;
   description: string;
   group: TStateGroups;
   name: string;

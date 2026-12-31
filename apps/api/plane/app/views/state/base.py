@@ -71,6 +71,7 @@ class StateViewSet(BaseViewSet):
             raise
 
     @allow_permission([ROLE.ADMIN])
+    @invalidate_cache(path="workspaces/:slug/states/", url_params=True, user=False)
     def partial_update(self, request, slug, project_id, pk):
         try:
             state = self.get_queryset().get(pk=pk)

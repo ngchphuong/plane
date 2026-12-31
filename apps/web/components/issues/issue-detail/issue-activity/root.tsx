@@ -20,6 +20,7 @@ import { CommentCreate } from "@/components/comments/comment-create";
 // hooks
 import { useProject } from "@/hooks/store/use-project";
 // local imports
+import { LogWorkButton, WorkLogs } from "../work-logs";
 import { IssueActivityCommentRoot } from "./activity-comment-root";
 import type { TActivityTab } from "./activity-tabs";
 import { ActivityTabs, getActivityTabId, getActivityTabPanelId } from "./activity-tabs";
@@ -35,7 +36,7 @@ type TIssueActivity = {
   isIntakeIssue?: boolean;
 };
 
-type TActivityTabKey = "all" | "activity" | "comment";
+type TActivityTabKey = "all" | "activity" | "comment" | "work_logs";
 
 const DEFAULT_ACTIVITY_TAB: TActivityTabKey = "all";
 
@@ -44,10 +45,8 @@ const ACTIVITY_TAB_FILTERS: Record<TActivityTabKey, TActivityFilters[]> = {
   all: defaultActivityFilters,
   activity: [EActivityFilterType.ACTIVITY, EActivityFilterType.STATE, EActivityFilterType.ASSIGNEE],
   comment: [EActivityFilterType.COMMENT],
+  work_logs: [],
 };
-
-const isActivityTabKey = (key: string | null | undefined): key is TActivityTabKey =>
-  !!key && Object.prototype.hasOwnProperty.call(ACTIVITY_TAB_FILTERS, key);
 
 export type TActivityOperations = {
   createComment: (data: Partial<TIssueComment>) => Promise<TIssueComment>;
@@ -80,7 +79,8 @@ export const IssueActivity = observer(function IssueActivity(props: TIssueActivi
     { key: "activity", label: t("common.activity") },
     { key: "comment", label: t("common.comments") },
   ];
-  const activeTabKey = isActivityTabKey(storedActiveTabKey) ? storedActiveTabKey : DEFAULT_ACTIVITY_TAB;
+  if (!isIntakeIssue) activityTabs.push({ key: "work_logs", label: t("work_item_time.history") });
+  const activeTabKey = activityTabs.find(({ key }) => key === storedActiveTabKey)?.key ?? DEFAULT_ACTIVITY_TAB;
   const activeTabFilters = ACTIVITY_TAB_FILTERS[activeTabKey];
   // Filters chosen in the filter menu, narrowed to the active tab. Falls back to the whole tab when
   // none of the chosen filters belong to it, so a tab never renders empty because of another tab's choice.
@@ -132,18 +132,22 @@ export const IssueActivity = observer(function IssueActivity(props: TIssueActivi
         idPrefix={tabIdPrefix}
         ariaLabel={t("common.activity")}
         actionsElement={
-          <>
-            {activeTabFilters.length > 1 && (
-              <ActivityFilterRoot
-                selectedFilters={effectiveFilters}
-                toggleFilter={toggleFilter}
-                isIntakeIssue={isIntakeIssue}
-                projectId={projectId}
-                filterKeys={activeTabFilters}
-              />
-            )}
-            <ActivitySortRoot sortOrder={sortOrder || E_SORT_ORDER.ASC} toggleSort={toggleSortOrder} />
-          </>
+          activeTabKey === "work_logs" ? (
+            !disabled && <LogWorkButton workspaceSlug={workspaceSlug} projectId={projectId} issueId={issueId} />
+          ) : (
+            <>
+              {activeTabFilters.length > 1 && (
+                <ActivityFilterRoot
+                  selectedFilters={effectiveFilters}
+                  toggleFilter={toggleFilter}
+                  isIntakeIssue={isIntakeIssue}
+                  projectId={projectId}
+                  filterKeys={activeTabFilters}
+                />
+              )}
+              <ActivitySortRoot sortOrder={sortOrder || E_SORT_ORDER.ASC} toggleSort={toggleSortOrder} />
+            </>
+          )
         }
       />
 
@@ -155,21 +159,32 @@ export const IssueActivity = observer(function IssueActivity(props: TIssueActivi
         className="flex flex-col gap-5 py-6"
       >
         <div className="min-h-[200px]">
-          <div className="space-y-3">
-            {showCommentBox && sortOrder === E_SORT_ORDER.DESC && renderCommentCreationBox}
-            <IssueActivityCommentRoot
-              projectId={projectId}
+          {activeTabKey === "work_logs" ? (
+            <WorkLogs
+              key={issueId}
               workspaceSlug={workspaceSlug}
-              isIntakeIssue={isIntakeIssue}
+              projectId={projectId}
               issueId={issueId}
-              selectedFilters={effectiveFilters}
-              activityOperations={activityOperations}
-              showAccessSpecifier={!!project.anchor}
+              view="history"
               disabled={disabled}
-              sortOrder={sortOrder || E_SORT_ORDER.ASC}
             />
-            {showCommentBox && sortOrder === E_SORT_ORDER.ASC && renderCommentCreationBox}
-          </div>
+          ) : (
+            <div className="space-y-3">
+              {showCommentBox && sortOrder === E_SORT_ORDER.DESC && renderCommentCreationBox}
+              <IssueActivityCommentRoot
+                projectId={projectId}
+                workspaceSlug={workspaceSlug}
+                isIntakeIssue={isIntakeIssue}
+                issueId={issueId}
+                selectedFilters={effectiveFilters}
+                activityOperations={activityOperations}
+                showAccessSpecifier={!!project.anchor}
+                disabled={disabled}
+                sortOrder={sortOrder || E_SORT_ORDER.ASC}
+              />
+              {showCommentBox && sortOrder === E_SORT_ORDER.ASC && renderCommentCreationBox}
+            </div>
+          )}
         </div>
       </div>
     </div>

@@ -61,7 +61,7 @@ class S3Storage(S3Boto3Storage):
         request_endpoint = None
         if os.environ.get("USE_MINIO") == "1" and request:
             endpoint_protocol = "https" if os.environ.get("MINIO_ENDPOINT_SSL") == "1" else request.scheme
-            request_endpoint = f"{endpoint_protocol}://{request.get_host()}"
+            request_endpoint = os.environ.get("MINIO_PUBLIC_ENDPOINT_URL") or f"{endpoint_protocol}://{request.get_host()}"
         # Calls the server makes itself (head, copy, upload, delete) use the configured endpoint, never a
         # host taken from the request, so a forged Host header cannot redirect them or the signed credentials.
         # ponytail: with no configured endpoint, server calls still fall back to the request host.

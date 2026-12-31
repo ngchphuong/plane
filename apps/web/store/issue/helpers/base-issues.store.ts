@@ -558,9 +558,28 @@ export abstract class BaseIssuesStore implements IBaseIssuesStore {
     issueId: string,
     data: Partial<TIssue>,
     shouldSync = true
-  ) {
-    // Store Before state of the issue
+  ): Promise<void> {
     const issueBeforeUpdate = clone(this.rootIssueStore.issues.getIssueById(issueId));
+    const destination =
+      shouldSync && data.state_id && data.state_id !== issueBeforeUpdate?.state_id
+        ? this.rootIssueStore.rootStore.state.getStateById(data.state_id)
+        : undefined;
+    if (issueBeforeUpdate && destination?.require_actual_time_on_entry) {
+      // Keep the card and its totals untouched until the combined PATCH succeeds.
+      return this.rootIssueStore.issueDetail.requestWorkLog({
+        issue: issueBeforeUpdate,
+        workspaceSlug,
+        projectId,
+        stateName: destination.name,
+        save: async (work_log) => {
+          const summary = await this.issueService.patchIssue(workspaceSlug, projectId, issueId, { ...data, work_log });
+          this.rootIssueStore.issueDetail.applyWorkLogs(issueId, summary);
+          await this.issueUpdate(workspaceSlug, projectId, issueId, data, false);
+          this.fetchParentStats(workspaceSlug, projectId);
+        },
+      });
+    }
+
     try {
       // Update the Respective Stores
       this.rootIssueStore.issues.updateIssue(issueId, data);
@@ -576,7 +595,10 @@ export abstract class BaseIssuesStore implements IBaseIssuesStore {
       } as TIssue);
 
       // call API to update the issue
-      await this.issueService.patchIssue(workspaceSlug, projectId, issueId, data);
+      const response = await this.issueService.patchIssue(workspaceSlug, projectId, issueId, data);
+      if ("estimated_minutes" in data && response) {
+        this.rootIssueStore.issues.updateIssue(issueId, { remaining_minutes: response.remaining_minutes });
+      }
 
       // call fetch Parent Stats
       this.fetchParentStats(workspaceSlug, projectId);

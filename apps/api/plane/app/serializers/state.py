@@ -22,6 +22,7 @@ class StateSerializer(BaseSerializer):
             "color",
             "group",
             "default",
+            "require_actual_time_on_entry",
             "description",
             "sequence",
             "order",

@@ -3,9 +3,11 @@
 # See the LICENSE file for details.
 
 import pytest
+from rest_framework.exceptions import ValidationError
 
 from plane.api.serializers.issue import IssueSerializer
-from plane.db.models import Project, ProjectMember, Label, User
+from plane.db.models import Issue, Project, ProjectMember, Label, State, User
+from plane.utils.serializers import validate_issue_work_time
 
 
 @pytest.mark.unit
@@ -59,3 +61,13 @@ class TestIssueSerializerAssigneeAndLabelValidation:
 
         assert serializer.is_valid(), serializer.errors
         assert list(serializer.validated_data["assignees"]) == [create_user.id]
+
+
+@pytest.mark.unit
+def test_guarded_transition_needs_confirmation_even_with_prior_actual():
+    issue = Issue(state=State(), actual_minutes=120)
+    target = State(require_actual_time_on_entry=True)
+
+    with pytest.raises(ValidationError) as error:
+        validate_issue_work_time(issue, {"state": target}, {})
+    assert error.value.detail == {"work_log": "WORK_LOG_REQUIRED"}

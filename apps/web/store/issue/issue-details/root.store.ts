@@ -16,6 +16,9 @@ import type {
   TIssueRelationTypes,
   TIssueServiceType,
   TWorkItemWidgets,
+  TWorkLog,
+  TWorkLogInput,
+  TWorkLogSummary,
 } from "@plane/types";
 // plane web store
 import { IssueActivityStore } from "./activity.store";
@@ -60,6 +63,15 @@ export type TIssueCrudOperationState = {
   existing: TIssueCrudState;
 };
 
+export type TTimeEntry = {
+  issue: TIssue;
+  workspaceSlug: string;
+  projectId: string;
+  stateName?: string;
+  log?: TWorkLog;
+  save: (input: TWorkLogInput) => Promise<void>;
+};
+
 export interface IIssueDetail
   extends
     IIssueStoreActions,
@@ -73,6 +85,13 @@ export interface IIssueDetail
     IIssueCommentStoreActions,
     IIssueCommentReactionStoreActions {
   // observables
+  timeEntry: (TTimeEntry & { close: () => void }) | undefined;
+  workLogs: Map<string, TWorkLogSummary>;
+  fetchWorkLogs: (workspaceSlug: string, projectId: string, issueId: string) => Promise<void>;
+  openWorkLog: (workspaceSlug: string, projectId: string, issue: TIssue, log?: TWorkLog) => void;
+  deleteWorkLog: (workspaceSlug: string, projectId: string, issueId: string, logId: string) => Promise<void>;
+  applyWorkLogs: (issueId: string, summary: TWorkLogSummary) => void;
+  requestWorkLog: (entry: TTimeEntry) => Promise<void>;
   peekIssue: TPeekIssue | undefined;
   relationKey: TIssueRelationTypes | null;
   issueLinkData: TIssueLink | null;
@@ -124,6 +143,8 @@ export interface IIssueDetail
 
 export class IssueDetail implements IIssueDetail {
   // observables
+  workLogs = observable.map<string, TWorkLogSummary>(undefined, { deep: false });
+  timeEntry: IIssueDetail["timeEntry"] = undefined;
   peekIssue: TPeekIssue | undefined = undefined;
   relationKey: TIssueRelationTypes | null = null;
   issueLinkData: TIssueLink | null = null;
@@ -153,7 +174,7 @@ export class IssueDetail implements IIssueDetail {
   serviceType: TIssueServiceType;
   // store
   rootIssueStore: IIssueRootStore;
-  issue: IIssueStore;
+  issue: IssueStore;
   reaction: IIssueReactionStore;
   attachment: IIssueAttachmentStore;
   subIssues: IIssueSubIssuesStore;
@@ -167,6 +188,9 @@ export class IssueDetail implements IIssueDetail {
   constructor(rootStore: IIssueRootStore, serviceType: TIssueServiceType) {
     makeObservable(this, {
       // observables
+      timeEntry: observable.ref,
+      requestWorkLog: action,
+      applyWorkLogs: action,
       peekIssue: observable,
       relationKey: observable,
       issueLinkData: observable,
@@ -220,6 +244,7 @@ export class IssueDetail implements IIssueDetail {
   // computed
   get isAnyModalOpen() {
     return (
+      !!this.timeEntry ||
       this.isCreateIssueModalOpen ||
       this.isIssueLinkModalOpen ||
       !!this.isParentIssueModalOpen ||
@@ -239,6 +264,60 @@ export class IssueDetail implements IIssueDetail {
   getIsIssuePeeked = (issueId: string) => this.peekIssue?.issueId === issueId;
 
   // actions
+  applyWorkLogs = (issueId: string, summary: TWorkLogSummary) => {
+    this.workLogs.set(issueId, summary);
+    const issue = this.issue.getIssueById(issueId);
+    if (issue) {
+      const { actual_minutes, remaining_minutes, estimated_minutes } = summary;
+      Object.assign(issue, { actual_minutes, remaining_minutes, estimated_minutes });
+    }
+  };
+
+  fetchWorkLogs = async (workspaceSlug: string, projectId: string, issueId: string) => {
+    const previous = this.workLogs.get(issueId);
+    const summary = await this.issue.issueService.workLogs(workspaceSlug, projectId, issueId, { method: "get" });
+    // Don't overwrite a save that finished while loading the history.
+    if (this.workLogs.get(issueId) === previous) this.applyWorkLogs(issueId, summary);
+  };
+
+  openWorkLog = (workspaceSlug: string, projectId: string, issue: TIssue, log?: TWorkLog) => {
+    void this.requestWorkLog({
+      workspaceSlug,
+      projectId,
+      issue,
+      log,
+      save: async (data) => {
+        const summary = await this.issue.issueService.workLogs(
+          workspaceSlug,
+          projectId,
+          issue.id,
+          log ? { method: "patch", id: log.id, data } : { method: "post", data }
+        );
+        this.applyWorkLogs(issue.id, summary);
+      },
+    });
+  };
+
+  deleteWorkLog = async (workspaceSlug: string, projectId: string, issueId: string, logId: string) => {
+    const summary = await this.issue.issueService.workLogs(workspaceSlug, projectId, issueId, {
+      method: "delete",
+      id: logId,
+    });
+    this.applyWorkLogs(issueId, summary);
+  };
+
+  requestWorkLog = (entry: TTimeEntry) =>
+    new Promise<void>((resolve) => {
+      this.timeEntry?.close();
+      this.timeEntry = {
+        ...entry,
+        close: action(() => {
+          this.timeEntry = undefined;
+          resolve();
+        }),
+      };
+    });
+
   setRelationKey = (relationKey: TIssueRelationTypes | null) => (this.relationKey = relationKey);
   setIssueCrudOperationState = (state: TIssueCrudOperationState) => (this.issueCrudOperationState = state);
   setPeekIssue = (peekIssue: TPeekIssue | undefined) => (this.peekIssue = peekIssue);

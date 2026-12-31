@@ -14,6 +14,7 @@ import {
   LabelsOutline,
   ModuleOutline,
   ParentOutline,
+  TimeTrackingOutline,
   UpdatedAtOutline,
   UserOutline,
 } from "@makeplane/propel/icons";
@@ -23,17 +24,21 @@ import { calculateTimeAgo, cn, renderFormattedDate } from "@plane/utils";
 import { SidebarPropertyListItem } from "@/components/common/layout/sidebar/property-list-item";
 import { EstimateSelect } from "@/components/dropdowns/estimate/estimate-select";
 import { IssueParentSelectRoot } from "@/components/issues/parent-select-root";
+import { WorkItemTimeInput } from "@/components/issues/work-item-time-input";
 // hooks
 import { useProjectEstimates } from "@/hooks/store/estimates";
 import { useIssueDetail } from "@/hooks/store/use-issue-detail";
 import { useMember } from "@/hooks/store/use-member";
 import { useProject } from "@/hooks/store/use-project";
+import { formatWorkItemTime } from "@/helpers/work-item-time";
+import { useCanEditWorkItemTime } from "@/hooks/use-can-edit-work-item-time";
 // local imports
 import { IssueCycleSelect } from "./cycle-select";
 import { IssueLabel } from "./label";
 import { IssueModuleSelect } from "./module-select";
 import type { TIssueOperations } from "./root";
 import { IssueDetailSidebarGroup } from "./sidebar-group";
+import { WorkLogs } from "./work-logs";
 
 type Props = {
   workspaceSlug: string;
@@ -52,7 +57,7 @@ const formatAuditDate = (date: string | null | undefined) =>
 
 /**
  * Work item properties shared by the detail page sidebar and the peek overview: grouped into
- * collapsible "Details" and "Project structure" sections, followed by created/updated metadata.
+ * collapsible details, time tracking and project structure, followed by created/updated metadata.
  */
 export const IssueDetailSidebarSections = observer(function IssueDetailSidebarSections(props: Props) {
   const { workspaceSlug, projectId, issueId, issueOperations, disabled, showUpdatedMeta = false } = props;
@@ -66,6 +71,7 @@ export const IssueDetailSidebarSections = observer(function IssueDetailSidebarSe
   const { getUserDetails } = useMember();
   // derived values
   const issue = getIssueById(issueId);
+  const canEditTime = useCanEditWorkItemTime(projectId, issue?.assignee_ids);
   if (!issue) return null;
 
   const projectDetails = getProjectById(issue.project_id);
@@ -142,6 +148,39 @@ export const IssueDetailSidebarSections = observer(function IssueDetailSidebarSe
               />
             </SidebarPropertyListItem>
           )}
+        </IssueDetailSidebarGroup>
+
+        <div className="w-full border-t border-subtle" />
+        <IssueDetailSidebarGroup label={t("work_item_time.tracking")}>
+          <SidebarPropertyListItem icon={EstimateOutline} label={t("work_item_time.estimated")}>
+            <div className="w-full">
+              <WorkItemTimeInput
+                key={issueId}
+                label={t("work_item_time.estimated")}
+                value={issue.estimated_minutes}
+                disabled={disabled || !canEditTime}
+                commitOnBlur
+                onChange={(minutes) => {
+                  if (minutes !== undefined)
+                    void issueOperations.update(workspaceSlug, projectId, issueId, { estimated_minutes: minutes });
+                }}
+              />
+            </div>
+          </SidebarPropertyListItem>
+          <SidebarPropertyListItem icon={TimeTrackingOutline} label={t("work_item_time.total")}>
+            <span className="px-2 text-body-sm-medium text-primary tabular-nums">
+              {formatWorkItemTime(issue.actual_minutes ?? 0)}
+            </span>
+          </SidebarPropertyListItem>
+          <SidebarPropertyListItem icon={EstimateOutline} label={t("work_item_time.remaining")}>
+            <span className="px-2 text-body-sm-regular text-secondary tabular-nums">
+              {issue.remaining_minutes == null ? t("common.none") : formatWorkItemTime(issue.remaining_minutes)}
+            </span>
+          </SidebarPropertyListItem>
+        </IssueDetailSidebarGroup>
+
+        <IssueDetailSidebarGroup label={t("work_item_time.contributors")}>
+          <WorkLogs workspaceSlug={workspaceSlug} projectId={projectId} issueId={issueId} view="contributors" />
         </IssueDetailSidebarGroup>
 
         {hasProjectStructureProperties && (

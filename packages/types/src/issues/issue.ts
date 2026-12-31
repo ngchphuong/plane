@@ -42,6 +42,29 @@ export enum EIssuesStoreType {
   TEAM_PROJECT_WORK_ITEMS = "TEAM_PROJECT_WORK_ITEMS",
 }
 
+export type TWorkLogInput = {
+  minutes: number;
+  started_at: string;
+  description_html: string;
+  remaining_action: "auto" | "keep" | "set" | "reduce";
+  remaining_minutes?: number;
+};
+
+export type TWorkLog = Pick<TWorkLogInput, "minutes" | "started_at" | "description_html"> & {
+  id: string;
+  user_id: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type TWorkLogSummary = {
+  results: TWorkLog[];
+  contributors: { user_id: string | null; minutes: number; percentage: number }[];
+  estimated_minutes: number | null;
+  actual_minutes: number;
+  remaining_minutes: number | null;
+};
+
 export type TBaseIssue = {
   id: string;
   sequence_id: number;
@@ -53,6 +76,9 @@ export type TBaseIssue = {
   label_ids: string[];
   assignee_ids: string[];
   estimate_point: string | null;
+  estimated_minutes?: number | null;
+  actual_minutes?: number | null;
+  remaining_minutes?: number | null;
 
   sub_issues_count: number;
   attachment_count: number;

@@ -165,6 +165,10 @@ class IntakeIssueUpdateSerializer(BaseSerializer):
                     workspace=instance.workspace, project=instance.project, default=True
                 ).first()
                 if default_state:
+                    if default_state.require_actual_time_on_entry:
+                        raise serializers.ValidationError(
+                            {"status": "This state requires work to be logged before acceptance."}
+                        )
                     issue.state = default_state
                     issue.save()
         return instance

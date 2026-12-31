@@ -240,6 +240,12 @@ export const IssueFormRoot = observer(function IssueFormRoot(props: IssueFormPro
           type_id: getValues<"type_id">("type_id"),
         };
 
+    // A duplicate may carry over the estimate, but has no work done yet.
+    if (data?.sourceIssueId) {
+      delete submitData.actual_minutes;
+      delete submitData.remaining_minutes;
+    }
+
     // this condition helps to move the issues from draft to project issues
     if (formData.hasOwnProperty("is_draft")) submitData.is_draft = formData.is_draft;
 

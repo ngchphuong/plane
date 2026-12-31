@@ -52,6 +52,7 @@ from .issue import (
     IssueSequence,
     IssueSubscriber,
     IssueVote,
+    IssueWorkLog,
     IssueVersion,
     IssueDescriptionVersion,
 )

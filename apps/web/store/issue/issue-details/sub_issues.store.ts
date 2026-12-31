@@ -214,13 +214,16 @@ export class IssueSubIssuesStore implements IIssueSubIssuesStore {
     oldIssue: Partial<TIssue> = {},
     fromModal: boolean = false
   ) => {
-    if (!fromModal)
+    if (!fromModal) {
       await this.rootIssueDetailStore.rootIssueStore.projectIssues.updateIssue(
         workspaceSlug,
         projectId,
         issueId,
         issueData
       );
+      if (issueData.state_id && this.rootIssueDetailStore.issue.getIssueById(issueId)?.state_id !== issueData.state_id)
+        return;
+    }
 
     // parent update
     if (issueData.hasOwnProperty("parent_id") && issueData.parent_id !== oldIssue.parent_id) {

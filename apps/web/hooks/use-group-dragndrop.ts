@@ -73,6 +73,15 @@ export const useGroupIssuesDragNDrop = (
     const isModuleChanged = Object.keys(data).includes(moduleKey);
     const isCycleChanged = Object.keys(data).includes(cycleKey);
 
+    // A cross-lane drop can also change the cycle or module. Wait for state confirmation first.
+    if (data.state_id && updateIssue) {
+      const changes = { ...data };
+      delete changes.cycle_id;
+      delete changes.module_ids;
+      await updateIssue(projectId, issueId, changes);
+      if (getIssueById(issueId)?.state_id !== data.state_id) return;
+    }
+
     if (isCycleChanged && workspaceSlug) {
       if (data[cycleKey]) {
         addCycleToIssue(workspaceSlug.toString(), projectId, data[cycleKey]?.toString() ?? "", issueId).catch(() =>
@@ -95,7 +104,7 @@ export const useGroupIssuesDragNDrop = (
       delete data[moduleKey];
     }
 
-    updateIssue && updateIssue(projectId, issueId, data).catch(() => setToast(errorToastProps));
+    if (!data.state_id && updateIssue) await updateIssue(projectId, issueId, data);
   };
 
   const handleOnDrop = async (source: GroupDropLocation, destination: GroupDropLocation) => {

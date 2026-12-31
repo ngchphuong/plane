@@ -5,7 +5,7 @@
 # Django imports
 from django.utils import timezone
 from lxml import html
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 
 #  Third party imports
 from rest_framework import serializers
@@ -27,6 +27,8 @@ from plane.db.models import (
     User,
     EstimatePoint,
 )
+from plane.utils.serializers import validate_issue_work_time
+from plane.utils.work_logs import WorkLogSerializer, queue_work_log_activity, update_issue_work_time
 from plane.utils.content_validator import (
     validate_html_content,
     validate_binary_data,
@@ -66,6 +68,8 @@ class IssueSerializer(BaseSerializer):
     type_id = serializers.PrimaryKeyRelatedField(
         source="type", queryset=IssueType.objects.all(), required=False, allow_null=True
     )
+
+    work_log = WorkLogSerializer(required=False, write_only=True)
 
     class Meta:
         model = Issue
@@ -179,6 +183,7 @@ class IssueSerializer(BaseSerializer):
         ):
             raise serializers.ValidationError("Estimate point is not valid please pass a valid estimate_point_id")
 
+        validate_issue_work_time(self.instance, data, self.context)
         return data
 
     def create(self, validated_data):
@@ -264,7 +269,18 @@ class IssueSerializer(BaseSerializer):
 
         return issue
 
+    @transaction.atomic
     def update(self, instance, validated_data):
+        self._work_log_applied = "work_log" in validated_data
+        instance = update_issue_work_time(instance, validated_data, self.context.get("actor_id"))
+        if getattr(instance, "_work_log_event", None):
+            self._work_log_event = instance._work_log_event
+            queue_work_log_activity(
+                issue_id=instance.pk,
+                project_id=instance.project_id,
+                actor_id=self.context.get("actor_id"),
+                payload={"work_log": instance._work_log_event},
+            )
         assignees = validated_data.pop("assignees", None)
         labels = validated_data.pop("labels", None)
 

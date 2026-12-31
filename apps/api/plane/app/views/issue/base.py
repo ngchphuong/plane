@@ -77,6 +77,7 @@ from plane.utils.grouper import (
 from plane.utils.host import base_host
 from plane.utils.issue_delete import delete_issue
 from plane.utils.serializers import writable_data
+from plane.utils.work_logs import time_summary, work_log_snapshot
 from plane.utils.issue_filters import issue_filters
 from plane.utils.order_queryset import order_issue_queryset
 from plane.utils.paginator import GroupedOffsetPaginator, SubGroupedOffsetPaginator
@@ -187,6 +188,9 @@ class IssueListEndpoint(BaseAPIView):
                 "sort_order",
                 "completed_at",
                 "estimate_point",
+                "estimated_minutes",
+                "actual_minutes",
+                "remaining_minutes",
                 "priority",
                 "start_date",
                 "target_date",
@@ -416,6 +420,8 @@ class IssueViewSet(BaseViewSet):
         serializer = IssueCreateSerializer(
             data=request.data,
             context={
+                "actor_id": request.user.id,
+                "slug": slug,
                 "project_id": project_id,
                 "workspace_id": project.workspace_id,
                 "default_assignee_id": project.default_assignee_id,
@@ -452,6 +458,9 @@ class IssueViewSet(BaseViewSet):
                     "sort_order",
                     "completed_at",
                     "estimate_point",
+                    "estimated_minutes",
+                    "actual_minutes",
+                    "remaining_minutes",
                     "priority",
                     "start_date",
                     "target_date",
@@ -690,7 +699,12 @@ class IssueViewSet(BaseViewSet):
 
         current_instance = json.dumps(IssueDetailSerializer(issue).data, cls=DjangoJSONEncoder)
 
-        serializer = IssueCreateSerializer(issue, data=request.data, partial=True, context={"project_id": project_id})
+        serializer = IssueCreateSerializer(
+            issue,
+            data=request.data,
+            partial=True,
+            context={"actor_id": request.user.id, "slug": slug, "project_id": project_id},
+        )
         if serializer.is_valid():
             serializer.save()
             # Read-only fields are ignored on save, so they are not reported as changes either.
@@ -725,6 +739,10 @@ class IssueViewSet(BaseViewSet):
                     issue_id=str(serializer.data.get("id", None)),
                     user_id=request.user.id,
                 )
+            if getattr(serializer, "_work_log_applied", False):
+                return Response(work_log_snapshot(serializer.instance))
+            if "estimated_minutes" in serializer.validated_data:
+                return Response(time_summary(serializer.instance))
             return Response(status=status.HTTP_204_NO_CONTENT)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
@@ -930,6 +948,9 @@ class IssuePaginatedViewSet(BaseViewSet):
             "sort_order",
             "completed_at",
             "estimate_point",
+            "estimated_minutes",
+            "actual_minutes",
+            "remaining_minutes",
             "priority",
             "start_date",
             "target_date",

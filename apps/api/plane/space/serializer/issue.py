@@ -182,7 +182,7 @@ class IssueSerializer(BaseSerializer):
 
     class Meta:
         model = Issue
-        fields = "__all__"
+        exclude = ["estimated_minutes", "actual_minutes", "remaining_minutes"]
         read_only_fields = [
             "workspace",
             "project",
@@ -264,7 +264,7 @@ class IssueCreateSerializer(BaseSerializer):
 
     class Meta:
         model = Issue
-        fields = "__all__"
+        exclude = ["estimated_minutes", "actual_minutes", "remaining_minutes"]
         read_only_fields = [
             "workspace",
             "project",
