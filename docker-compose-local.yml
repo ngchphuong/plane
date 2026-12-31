@@ -77,6 +77,15 @@ services:
     command: ./bin/docker-entrypoint-api-local.sh
     env_file:
       - ./apps/api/.env
+    environment:
+      # Container-to-container endpoints. The env file is also used for host-based dev.
+      DATABASE_URL: ""
+      POSTGRES_HOST: plane-db
+      REDIS_HOST: plane-redis
+      REDIS_URL: redis://plane-redis:6379/
+      RABBITMQ_HOST: plane-mq
+      AWS_S3_ENDPOINT_URL: http://plane-minio:9000
+      USE_MINIO: "1"
     depends_on:
       - plane-db
       - plane-redis
@@ -98,6 +107,14 @@ services:
     command: ./bin/docker-entrypoint-worker.sh
     env_file:
       - ./apps/api/.env
+    environment:
+      DATABASE_URL: ""
+      POSTGRES_HOST: plane-db
+      REDIS_HOST: plane-redis
+      REDIS_URL: redis://plane-redis:6379/
+      RABBITMQ_HOST: plane-mq
+      AWS_S3_ENDPOINT_URL: http://plane-minio:9000
+      USE_MINIO: "1"
     depends_on:
       - api
       - plane-db
@@ -117,6 +134,14 @@ services:
     command: ./bin/docker-entrypoint-beat.sh
     env_file:
       - ./apps/api/.env
+    environment:
+      DATABASE_URL: ""
+      POSTGRES_HOST: plane-db
+      REDIS_HOST: plane-redis
+      REDIS_URL: redis://plane-redis:6379/
+      RABBITMQ_HOST: plane-mq
+      AWS_S3_ENDPOINT_URL: http://plane-minio:9000
+      USE_MINIO: "1"
     depends_on:
       - api
       - plane-db
@@ -136,6 +161,14 @@ services:
     command: ./bin/docker-entrypoint-migrator.sh --settings=plane.settings.local
     env_file:
       - ./apps/api/.env
+    environment:
+      DATABASE_URL: ""
+      POSTGRES_HOST: plane-db
+      REDIS_HOST: plane-redis
+      REDIS_URL: redis://plane-redis:6379/
+      RABBITMQ_HOST: plane-mq
+      AWS_S3_ENDPOINT_URL: http://plane-minio:9000
+      USE_MINIO: "1"
     depends_on:
       - plane-db
       - plane-redis
